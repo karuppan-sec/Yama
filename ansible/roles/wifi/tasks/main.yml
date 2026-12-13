@@ -1,0 +1,32 @@
+- name: Find the Wi-Fi interface
+  ansible.builtin.shell: ls /sys/class/net | grep -m1 '^wl'
+  register: wif
+  changed_when: false
+
+- name: Wi-Fi netplan (password stays root-only on this host)
+  ansible.builtin.template:
+    src: 60-wifi.yaml.j2
+    dest: /etc/netplan/60-wifi.yaml
+    mode: "0600"
+  register: wifi_cfg
+  no_log: true
+
+- name: Apply netplan
+  ansible.builtin.command: netplan apply
+  when: wifi_cfg.changed
+
+- name: Is this a Realtek RTL8821CE (rtw88)?
+  ansible.builtin.shell: lspci -n | grep -qi '10ec:c821'
+  register: rtl
+  changed_when: false
+  failed_when: false
+
+- name: RTL8821CE power-save fix (applies after reboot)
+  ansible.builtin.copy:
+    dest: /etc/modprobe.d/rtw88-yama.conf
+    mode: "0644"
+    content: |
+      # Yama: keep the RTL8821CE stable
+      options rtw88_core disable_lps_deep=y
+      options rtw88_pci disable_aspm=y
+  when: (wifi.realtek_rtw88_fix | string) == 'True' or ((wifi.realtek_rtw88_fix | string) == 'auto' and rtl.rc == 0)

@@ -1,0 +1,81 @@
+# Yama patches to CAPEv2 (made against kevoreilly/CAPEv2 cd68b9fda05d, tested on Yama 2026-12-13, task #19):
+#  - analyzer.py: task option sysinject (default 0 in interactive runs) keeps the monitor out of critical
+#    processes; injecting them caused CRITICAL_PROCESS_DIED (0xEF) in a long interactive run.
+#  - startup.py: CAPE sends the guest clock in UTC, so set system time (the guest applies its own time zone).
+#  - web_utils.py: the "1970" custom-clock branch uses UTC too.
+diff --git a/analyzer/windows/analyzer.py b/analyzer/windows/analyzer.py
+index 05e73b275..2a517bb3f 100644
+--- a/analyzer/windows/analyzer.py
++++ b/analyzer/windows/analyzer.py
+@@ -111,6 +111,20 @@ LOADER32 = None
+ LOADER64 = None
+ ANALYSIS_TIMED_OUT = False
+ INTERACTIVE_MODE = False
++# Critical processes: if the monitor faults inside one, Windows bugchecks with
++# CRITICAL_PROCESS_DIED (0xEF). Option sysinject=0 skips them; the default is 0
++# in interactive mode (long, human-driven runs) and 1 otherwise.
++CRITICAL_IMAGE_NAMES = ("services.exe", "lsass.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "smss.exe")
++
++
++def sysinject_allowed(options):
++    value = str(options.get("sysinject", "")).strip().lower()
++    if value in ("0", "no", "false", "off"):
++        return False
++    if value in ("1", "yes", "true", "on"):
++        return True
++    return not INTERACTIVE_MODE
++
+ 
+ PID = os.getpid()
+ PPID = Process(pid=PID).get_parent_pid()
+@@ -1360,6 +1374,12 @@ class CommandPipeHandler:
+     def _inject_service_pid(self, target_pid):
+         """Inject the monitor into a critical/service process if not already tracked."""
+         pid_int = int(target_pid)
++        if not sysinject_allowed(self.analyzer.options) and pid_int in (
++            int(self.analyzer.SERVICES_PID or 0),
++            int(self.analyzer.get_dcomlaunch_pid() or 0),
++        ):
++            log.info("sysinject=0: not injecting critical service process pid %d", pid_int)
++            return False
+         injected = False
+         with self.analyzer.pid_inject_lock(pid_int):
+             with self.analyzer.process_lock:
+@@ -1641,7 +1661,12 @@ class CommandPipeHandler:
+                                 self.analyzer.CRITICAL_PROCESS_LIST.append(int(self.analyzer.SERVICES_PID))
+                         log.info("Announced %s process name: %s pid: %d", "64-bit" if is_64bit else "32-bit", filename, process_id)
+                         # We want to prevent multiple injection attempts if one is already underway
+-                        if is_uia_surrogate_process(proc, filepath, self.analyzer):
++                        if not sysinject_allowed(self.analyzer.options) and (
++                            filename.lower() in CRITICAL_IMAGE_NAMES
++                            or process_id in (int(self.analyzer.SERVICES_PID or 0), int(self.analyzer.get_dcomlaunch_pid() or 0))
++                        ):
++                            log.info("sysinject=0: skipping injection into critical process %s (pid: %d)", filename, process_id)
++                        elif is_uia_surrogate_process(proc, filepath, self.analyzer):
+                             log.info("Skipping injection into UIA/MSAA cross-bitness surrogate process %s (pid: %d)", filename, process_id)
+                         elif not in_protected_path(filepath) and not self.analyzer.files.is_protected_filename(filename):
+                             with self.analyzer.process_lock:
+diff --git a/analyzer/windows/lib/core/startup.py b/analyzer/windows/lib/core/startup.py
+index 0ddd8eef5..d138f7f3a 100644
+--- a/analyzer/windows/lib/core/startup.py
++++ b/analyzer/windows/lib/core/startup.py
+@@ -59,4 +59,5 @@ def set_clock(clock, timeout):
+     st.wMinute = clock.minute
+     st.wSecond = clock.second
+     st.wMilliseconds = 0
+-    KERNEL32.SetLocalTime(ctypes.byref(st))
++    # The host sends the clock in UTC: set system time, guest applies its own time zone.
++    KERNEL32.SetSystemTime(ctypes.byref(st))
+diff --git a/lib/cuckoo/common/web_utils.py b/lib/cuckoo/common/web_utils.py
+index e7c948c28..2c59c7d01 100644
+--- a/lib/cuckoo/common/web_utils.py
++++ b/lib/cuckoo/common/web_utils.py
+@@ -2031,7 +2031,7 @@ def parse_request_arguments(request, keyword="POST"):
+     if not clock:
+         clock = datetime.fromtimestamp(0, timezone.utc).replace(tzinfo=None)
+     elif "1970" in clock:
+-        clock = datetime.now().strftime("%m-%d-%Y %H:%M:%S")
++        clock = datetime.now(timezone.utc).strftime("%m-%d-%Y %H:%M:%S")  # Yama: guest clock is UTC-based
+     enforce_timeout = force_bool(getattr(request, keyword).get("enforce_timeout", False))
+     unique = force_bool(getattr(request, keyword).get("unique", False))
+     tlp = getattr(request, keyword).get("tlp")

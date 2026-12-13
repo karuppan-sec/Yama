@@ -1,0 +1,28 @@
+[Unit]
+Description=Yama control service (End and revert), loopback only
+After=network.target postgresql.service libvirtd.service cape.service
+Wants=libvirtd.service
+
+[Service]
+Type=simple
+User=cape
+Group=cape
+WorkingDirectory=/opt/CAPEv2/web
+# same environment cape-web uses (DB DSN etc.)
+EnvironmentFile=-/opt/CAPEv2/conf/cape-web.env
+Environment=YAMA_CTL_PORT=8091
+ExecStart=/usr/local/bin/uv run --no-sync python /usr/local/lib/yama-ctl/yamactl.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+# CAPE settings.py talks to the rooter socket in /tmp (/tmp/cuckoo-rooter), so no private /tmp
+PrivateTmp=no
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

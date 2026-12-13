@@ -1,0 +1,23 @@
+# Written by the Yama installer: overrides for CAPEv2 installer/kvm-qemu.sh (sourced from its dir).
+# These strings replace "QEMU" / "BOCHS" / "BXPC" that malware looks for inside the guest.
+{% set p = antivm[antivm_vendor] %}
+cpuid="{{ p.cpuid }}"
+hypervisor_string_replacemnt="{{ p.hypervisor_string }}"
+bochs_cpu_replacement="{{ p.bochs_cpu }}"
+qemu_bochs_cpu='{{ p.qemu_bochs_cpu }}'
+qemu_space_replacement="{{ p.space }}"
+
+qemu_hd_replacement="SAMSUNG MZ76E120"
+qemu_dvd_replacement="HL-DT-ST WH1"
+PEN_REPLACER='Wacom'
+SCSI_REPLACER='Samsung'
+ATAPI_REPLACER='HL-DT-ST'
+MICRODRIVE_REPLACER='SanDisk'
+BOCHS_BLOCK_REPLACER='Samsung'
+BOCHS_BLOCK_REPLACER2='Samsung'
+BOCHS_BLOCK_REPLACER3='Samsung'
+# ACPI OEM table id is 4 chars; SeaBIOS APPNAME6 is 6 chars.
+BXPC_REPLACER='ALSK'
+BOCHS_SEABIOS_BLOCK_REPLACER='ALASKA'
+
+VM_NETWORK_RANGE="{{ cape.vm_network }}"

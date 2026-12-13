@@ -1,0 +1,74 @@
+# --- Data disk (analyses, logs, sources) ---------------------------------------------------
+- name: Format the data disk (only with data_disk.wipe and a device set)
+  when: data_disk.wipe | bool and data_disk.device | length > 0
+  block:
+    - name: Refuse a disk that holds the running system
+      ansible.builtin.shell: |
+        set -e
+        d=$(readlink -f "{{ data_disk.device }}")
+        for m in / /boot /boot/efi; do
+          src=$(findmnt -n -o SOURCE "$m" || true); [ -z "$src" ] && continue
+          lsblk -ns -o PKNAME,NAME "$src" | tr ' ' '\n' | grep -qx "$(basename "$d")" && { echo "$d holds $m"; exit 1; }
+        done
+        pvs --noheadings -o pv_name | grep -q "^ *$d" && { echo "$d is an LVM PV"; exit 1; }
+        blkid -L "{{ data_disk.label }}" >/dev/null && echo already-formatted || echo blank
+      register: disk_check
+      changed_when: false
+
+    - name: Partition and format {{ data_disk.device }} as {{ data_disk.label }}
+      ansible.builtin.shell: |
+        set -e
+        d=$(readlink -f "{{ data_disk.device }}")
+        wipefs -a "$d"
+        parted -s "$d" mklabel gpt mkpart "{{ data_disk.label }}" ext4 1MiB 100%
+        partprobe "$d"; udevadm settle
+        p=$(lsblk -lnp -o NAME "$d" | sed -n 2p)
+        mkfs.ext4 -q -F -L "{{ data_disk.label }}" -m 1 "$p"
+      when: disk_check.stdout == 'blank'
+
+- name: Look for the data disk
+  ansible.builtin.command: blkid -L {{ data_disk.label }}
+  register: data_part
+  changed_when: false
+  failed_when: false
+
+- name: Mount the data disk at {{ data_disk.mount }}
+  ansible.posix.mount:
+    path: "{{ data_disk.mount }}"
+    src: "LABEL={{ data_disk.label }}"
+    fstype: ext4
+    opts: defaults,nofail
+    state: mounted
+  when: data_part.rc == 0
+
+- name: Data folders (on the root disk when there is no data disk)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ yama_user }}"
+    group: "{{ yama_user }}"
+  loop: ["{{ data_disk.mount }}", "{{ yama_log_dir }}", "{{ data_disk.mount }}/src", "{{ data_disk.mount }}/iso"]
+
+# --- VM image volume ---------------------------------------------------------------------
+- name: LV for VM images
+  community.general.lvol:
+    vg: "{{ vm_pool.vg }}"
+    lv: "{{ vm_pool.name }}"
+    size: "{{ vm_pool.size }}"
+    resizefs: false
+    shrink: false
+
+- name: Filesystem on the VM image LV
+  community.general.filesystem:
+    dev: "/dev/{{ vm_pool.vg }}/{{ vm_pool.name }}"
+    fstype: ext4
+    opts: "-L {{ vm_pool.name }}"
+
+- name: Mount the VM image LV
+  ansible.posix.mount:
+    path: "{{ vm_pool.mount }}"
+    src: "/dev/{{ vm_pool.vg }}/{{ vm_pool.name }}"
+    fstype: ext4
+    opts: defaults,nofail
+    state: mounted
+# The libvirt pool itself is defined in the cape_kvm role, once libvirt exists.

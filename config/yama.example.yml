@@ -1,0 +1,90 @@
+# Yama installer settings. Copy to config/yama.yml and edit.
+# config/yama.yml is git-ignored: it may hold your Wi-Fi password.
+
+# Account that runs Yama and owns the VMs (must already exist: the Ubuntu install user).
+yama_user: yama
+
+# SSH public keys allowed to log in as yama_user. Password login is turned off,
+# so at least one key is REQUIRED or the installer stops before locking you out.
+ssh_authorized_keys:
+  - "ssh-ed25519 AAAA...replace-me... yama"
+
+# Networks allowed to reach SSH (ufw). Everything else inbound is denied.
+ssh_allowed_cidrs:
+  - 192.168.1.0/24          # your home/lab LAN
+
+# Passwordless sudo for yama_user (convenient for remote admin; set false to keep password sudo).
+sudo_nopasswd: true
+
+# Optional Wi-Fi. Leave ssid empty for Ethernet-only hosts.
+wifi:
+  ssid: ""
+  password: ""          # kept only in /etc/netplan (mode 600) on the host
+  realtek_rtw88_fix: auto   # auto | true | false: RTL8821CE power-save fix
+
+# Host time zone (logs, web UI). Guests keep their own time zone, set under guest: below.
+host_timezone: Etc/UTC
+
+# Laptop host: ignore lid close and idle sleep.
+no_sleep: true
+
+# Laptop console: each SSH login (or key press) wakes the screen with a banner, an ASCII raven flies
+# for a minute, then the backlight goes off.
+screen_watch: true
+
+# Data disk for analyses, logs and sources (ext4, label yama-data, mounted at /srv/yama-data).
+data_disk:
+  label: yama-data
+  mount: /srv/yama-data
+  # To FORMAT a blank disk, set device to a stable path (e.g. /dev/disk/by-id/ata-TOSHIBA_...)
+  # AND wipe: true. With wipe: false the installer only mounts an existing yama-data filesystem,
+  # and without one it keeps everything on the root disk.
+  device: ""
+  wipe: false
+
+# VM image volume: an LV carved from the root VG, used as libvirt pool "yama-images".
+vm_pool:
+  name: yama-images
+  vg: ubuntu-vg
+  size: 100G
+  mount: /var/lib/libvirt/images/yama
+
+# Anti-VM strings baked into CAPE's patched QEMU/SeaBIOS. Keep the CPU vendor matching the host CPU.
+# "auto" picks AMD or Intel defaults from /proc/cpuinfo.
+antivm_profile: auto
+
+# CAPE
+cape:
+  repo: https://github.com/kevoreilly/CAPEv2.git
+  version: cd68b9fda05d8e3c8e90ff4fcff8aaa28fe35f1d   # the CAPE commit Yama's patches are tested on
+  vm_network: 192.168.122   # libvirt default NAT; host is .1
+  resultserver_port: 62743  # not CAPE's default 2042, which malware can fingerprint
+
+# Optional: reach Yama from your phone or laptop over Tailscale (never from the open internet).
+remote_access:
+  tailscale: false
+  hostname: yama
+  authkey: ""            # tskey-auth-... for an unattended join; empty = the installer prints a login link
+  serve_cape_ui: true    # CAPE UI at https://yama.<your-tailnet>.ts.net (enable Serve/HTTPS once in the admin console)
+  cape_login: true       # CAPE web login; the admin password is generated into /root/cape-web-<admin>-password
+  cape_admin: admin
+
+# Stage 2: the Windows analysis guest (guest/build-guest.sh --iso <your Windows ISO>).
+guest:
+  name: win10-01
+  ip: 192.168.122.101
+  memory_gib: 4
+  vcpus: 2
+  disk_gb: 60
+  edition: Pro              # must exist in the ISO: Pro, Home, Education or Enterprise
+  # The fake person who "uses" the PC (the password is generated and kept root-only on the host).
+  username: daniel
+  fullname: Daniel Ortiz
+  computer_name: auto       # auto = DESKTOP-XXXXXXX
+  # Windows time zone name, and its UTC offset in minutes (the VM's clock is shifted to match).
+  timezone: India Standard Time
+  utc_offset_minutes: 330
+  system_locale: en-IN
+  user_locale: en-IN
+  input_locale: "0409:00000409"   # US keyboard
+  acrobat: true             # Adobe Reader (726 MB download) for PDF samples

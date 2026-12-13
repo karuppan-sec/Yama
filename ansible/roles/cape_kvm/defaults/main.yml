@@ -1,0 +1,14 @@
+cape_src: "{{ data_disk.mount }}/src/CAPEv2"
+antivm:
+  amd:      # proven on Yama (Ryzen 5 2500U), 2026-12-10
+    cpuid: "AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx"
+    hypervisor_string: "AuthenticAMD"
+    bochs_cpu: "AMDCPU"
+    qemu_bochs_cpu: 'AMD\/AMD'
+    space: "amd "
+  intel:    # UNTESTED: check a guest with pafish/al-khaser before trusting it
+    cpuid: "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"
+    hypervisor_string: "GenuineIntel"
+    bochs_cpu: "INTELCPU"
+    qemu_bochs_cpu: 'Intel\/Intel'
+    space: "intel "

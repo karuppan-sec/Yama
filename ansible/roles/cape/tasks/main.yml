@@ -1,0 +1,114 @@
+- name: Has a guest been built already?
+  ansible.builtin.stat: { path: "{{ yama_state }}/guest.done" }
+  register: guest_done_early
+
+- name: Helpers for later stages
+  ansible.builtin.apt: { name: [crudini, xorriso, wimtools, python3-yaml, python3-pil, python3-pip] }
+
+- name: Host time zone (the guest's clock follows UTC from CAPE; this only affects host logs and the UI)
+  community.general.timezone: { name: "{{ host_timezone | default('Etc/UTC') }}" }
+
+- name: CAPE database password (made once on this host, root-only, never printed)
+  ansible.builtin.shell: |
+    umask 077
+    [ -s "{{ cape_db_password_file }}" ] && exit 0
+    head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 28 > "{{ cape_db_password_file }}"
+    echo CREATED
+  register: pw
+  changed_when: "'CREATED' in pw.stdout"
+  no_log: true
+
+- name: Settings for cape2.sh
+  ansible.builtin.copy:
+    dest: "{{ cape_src }}/installer/cape-config.sh"
+    mode: "0600"
+    content: |
+      # Written by the Yama installer (sourced by cape2.sh)
+      NETWORK_IFACE=virbr0
+      IFACE_IP="{{ cape.vm_network }}.1"
+      PASSWD="$(cat {{ cape_db_password_file }})"
+      USER="cape"
+
+- name: Already installed?
+  ansible.builtin.stat: { path: "{{ yama_state }}/cape.done" }
+  register: cape_done
+
+- name: Install CAPEv2 (cape2.sh base, 30-60 min; log in {{ yama_log_dir }}/cape2.log)
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd "{{ cape_src }}/installer"
+    bash cape2.sh base {{ cape.vm_network }}.1 2>&1 | tee -a "{{ yama_log_dir }}/cape2.log"
+  args: { executable: /bin/bash }
+  environment: { DEBIAN_FRONTEND: noninteractive }
+  async: 10800
+  poll: 60
+  when: not cape_done.stat.exists
+
+- name: Mark CAPE installed
+  ansible.builtin.shell: date -Is > "{{ yama_state }}/cape.done"
+  when: not cape_done.stat.exists
+
+- name: Yama patches to CAPE (BSOD in interactive runs, guest clock)
+  ansible.builtin.copy: { src: yama-cape.patch, dest: /usr/local/lib/yama/yama-cape.patch, mode: "0644" }
+
+- name: Apply the Yama CAPE patches (skipped when already applied)
+  ansible.builtin.shell: |
+    set -e
+    G="git -c safe.directory={{ cape_home }} -C {{ cape_home }}"
+    P=/usr/local/lib/yama/yama-cape.patch
+    if $G apply --reverse --check "$P" 2>/dev/null; then echo ALREADY; exit 0; fi
+    $G apply --check "$P" || { echo "The Yama CAPE patch doesn't apply to this CAPE version ($($G log -1 --format=%h)). Pin cape.version to cd68b9fda05d or update the patch." >&2; exit 1; }
+    $G apply "$P"
+    chown -R cape:cape {{ cape_home }}/analyzer/windows {{ cape_home }}/lib/cuckoo/common/web_utils.py
+    echo APPLIED
+  register: cape_patch
+  changed_when: "'APPLIED' in cape_patch.stdout"
+  notify: Restart CAPE
+
+# Analyses and PCAPs go to the big data disk instead of the SSD.
+# TODO(verify against Yama): match exactly how the hand install moved storage.
+- name: Storage folder on the data disk
+  ansible.builtin.file: { path: "{{ cape_storage }}", state: directory, owner: cape, group: cape }
+
+- name: Move any existing storage, then link it
+  ansible.builtin.shell: |
+    s="{{ cape_home }}/storage"
+    [ -L "$s" ] && [ "$(readlink -f "$s")" = "{{ cape_storage }}" ] && exit 0
+    if [ -d "$s" ]; then cp -a "$s/." "{{ cape_storage }}/" && rm -rf "$s"; fi
+    ln -s "{{ cape_storage }}" "$s" && chown -h cape:cape "$s"
+    echo LINKED
+  register: st
+  changed_when: "'LINKED' in st.stdout"
+
+- name: Result server on the VM bridge, on a non-default port
+  community.general.ini_file:
+    path: "{{ cape_home }}/conf/cuckoo.conf"
+    section: resultserver
+    option: "{{ item.k }}"
+    value: "{{ item.v }}"
+    backup: true
+  loop:
+    - { k: ip, v: "{{ cape.vm_network }}.1" }
+    - { k: port, v: "{{ cape.resultserver_port | default(62743) | string }}" }
+  notify: Restart CAPE
+
+# CAPE ships sample machines (cuckoo1, cape1) in kvm.conf. With them listed, cape.service crash-loops
+# on the first host. Start with an empty list; guest/build-guest.sh adds each guest it builds.
+- name: No sample machines in kvm.conf until a guest is built
+  community.general.ini_file:
+    path: "{{ cape_home }}/conf/kvm.conf"
+    section: kvm
+    option: machines
+    value: ""
+    allow_no_value: false
+    backup: true
+  when: not guest_done_early.stat.exists
+
+- name: CAPE services up (the scheduler waits for a guest, so it stays off here)
+  ansible.builtin.systemd: { name: "{{ item }}", state: started, enabled: true }
+  loop: [cape-processor, cape-web, cape-rooter]
+  failed_when: false
+
+- name: Scheduler stays off until stage 2 registers a guest (it powers off any VM it lists at start-up)
+  ansible.builtin.systemd: { name: cape, state: stopped, enabled: false }
+  when: not guest_done_early.stat.exists

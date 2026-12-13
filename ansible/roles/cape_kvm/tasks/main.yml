@@ -1,0 +1,74 @@
+- name: Host CPU vendor
+  ansible.builtin.shell: grep -m1 -o -E 'AuthenticAMD|GenuineIntel' /proc/cpuinfo
+  register: cpu_vendor
+  changed_when: false
+
+- name: Pick the anti-VM profile
+  ansible.builtin.set_fact:
+    antivm_vendor: "{{ antivm_profile if antivm_profile != 'auto' else ('amd' if cpu_vendor.stdout == 'AuthenticAMD' else 'intel') }}"
+
+- name: CAPEv2 source
+  ansible.builtin.git:
+    repo: "{{ cape.repo }}"
+    dest: "{{ cape_src }}"
+    version: "{{ cape.version }}"
+    depth: 1
+  register: cape_git
+
+- name: Anti-VM settings for kvm-qemu.sh
+  ansible.builtin.template:
+    src: kvm-config.sh.j2
+    dest: "{{ cape_src }}/installer/kvm-config.sh"
+    mode: "0644"
+
+- name: Already built?
+  ansible.builtin.stat: { path: "{{ yama_state }}/kvm-qemu.done" }
+  register: kvm_done
+
+- name: Build patched QEMU, SeaBIOS and libvirt (kvm-qemu.sh all, 30-90 min; log in {{ yama_log_dir }}/kvm-qemu.log)
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd "{{ cape_src }}/installer"
+    chmod +x kvm-qemu.sh
+    ./kvm-qemu.sh all {{ yama_user }} 2>&1 | tee -a "{{ yama_log_dir }}/kvm-qemu.log"
+  args: { executable: /bin/bash }
+  environment: { DEBIAN_FRONTEND: noninteractive }
+  async: 14400
+  poll: 60
+  when: not kvm_done.stat.exists
+
+- name: Mark the build done and ask for a reboot (new kernel/modules)
+  ansible.builtin.shell: |
+    date -Is > "{{ yama_state }}/kvm-qemu.done"
+    echo "kvm-qemu.sh installed a new kernel/libvirt" > "{{ yama_state }}/needs-reboot"
+  when: not kvm_done.stat.exists
+
+- name: Stop here until the reboot
+  ansible.builtin.meta: end_play
+  when: not kvm_done.stat.exists
+
+- name: Hold the patched packages so apt never swaps them
+  ansible.builtin.shell: |
+    for p in $(dpkg -l | awk '/^ii/ && ($2 ~ /^(qemu|libvirt|seabios)/) {print $2}'); do apt-mark hold "$p" >/dev/null; done
+    apt-mark showhold | grep -E '^(qemu|libvirt|seabios)' | wc -l
+  register: held
+  changed_when: false
+
+- name: Libvirt image pool on the VM volume
+  ansible.builtin.shell: |
+    virsh pool-info {{ vm_pool.name }} >/dev/null 2>&1 && exit 0
+    virsh pool-define-as {{ vm_pool.name }} dir --target {{ vm_pool.mount }}
+    virsh pool-start {{ vm_pool.name }}
+    virsh pool-autostart {{ vm_pool.name }}
+    echo CREATED
+  register: pool
+  changed_when: "'CREATED' in pool.stdout"
+
+- name: Default NAT network up (virbr0, {{ cape.vm_network }}.1)
+  ansible.builtin.shell: |
+    virsh net-info default >/dev/null 2>&1 || exit 2
+    virsh net-autostart default >/dev/null
+    virsh net-info default | grep -q 'Active:.*yes' && exit 0
+    virsh net-start default && echo STARTED
+  register: net
+  changed_when: "'STARTED' in net.stdout"

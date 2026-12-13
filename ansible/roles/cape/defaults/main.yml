@@ -1,0 +1,4 @@
+cape_src: "{{ data_disk.mount }}/src/CAPEv2"
+cape_home: /opt/CAPEv2
+cape_db_password_file: /root/cape-db-password
+cape_storage: "{{ data_disk.mount }}/cape/storage"

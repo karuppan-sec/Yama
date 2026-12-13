@@ -1,0 +1,3 @@
+# SHA256 of Windows ISOs that Yama has built a working guest from (Microsoft's published hashes).
+# An ISO not listed here still builds; the installer just warns.
+EDC53C5C5FE6926DEA23FC3E884FBCF78CC2B9E76364BE968F806FC6D42B59D2  Win10_22H2_EnglishInternational_x64v1.iso  (tested 2026-12-10)

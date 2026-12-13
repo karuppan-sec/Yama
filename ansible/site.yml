@@ -1,0 +1,28 @@
+# Yama stage 1 (host). Every role is idempotent: re-running changes nothing that is already right.
+- name: Yama sandbox host
+  hosts: localhost
+  become: true
+  vars:
+    yama_state: /var/lib/yama-install
+    yama_log_dir: "{{ data_disk.mount }}/logs"
+  pre_tasks:
+    - name: Refuse to lock you out (at least one SSH key is required)
+      ansible.builtin.assert:
+        that:
+          - ssh_authorized_keys | length > 0
+          - ssh_authorized_keys | reject('search', 'replace-me') | list | length > 0
+        fail_msg: "Put your real SSH public key in ssh_authorized_keys before installing."
+  roles:
+    - { role: base,          tags: [base] }
+    - { role: nosleep,       tags: [nosleep],  when: no_sleep | bool }
+    - { role: wifi,          tags: [wifi],     when: wifi.ssid | length > 0 }
+    - { role: ssh_hardening, tags: [ssh] }
+    - { role: firewall,      tags: [firewall] }
+    - { role: storage,       tags: [storage] }
+    - { role: screen_watch,  tags: [screen],   when: screen_watch | bool }
+    - { role: cape_kvm,      tags: [cape_kvm, cape] }
+    - { role: cape,          tags: [cape] }
+    - { role: guest_network, tags: [network, cape] }
+    - role: remote_access
+      tags: [remote]
+      when: remote_access is defined and remote_access.tailscale | bool

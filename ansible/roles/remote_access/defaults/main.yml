@@ -1,0 +1,7 @@
+remote_access:
+  tailscale: false
+  hostname: yama
+  authkey: ""            # tskey-auth-...; empty = print a login URL and wait for you to open it
+  serve_cape_ui: true    # https://<hostname>.<tailnet>.ts.net -> CAPE UI (enable Serve/HTTPS once in the tailnet admin console)
+  cape_login: true       # turn on CAPE's web login; the first admin's password goes to /root/cape-web-<user>-password
+  cape_admin: admin

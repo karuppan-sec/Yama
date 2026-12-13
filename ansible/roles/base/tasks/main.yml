@@ -1,0 +1,23 @@
+- name: State and log folders
+  ansible.builtin.file: { path: "{{ yama_state }}", state: directory, mode: "0700" }
+
+- name: Base packages
+  ansible.builtin.apt:
+    name: [git, curl, ca-certificates, jq, parted, lvm2, e2fsprogs, cpu-checker, ufw, aptitude]
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Stop unattended upgrades from replacing the patched stack (patch the host by hand)
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    masked: true
+    state: stopped
+  loop: [apt-daily-upgrade.timer, apt-daily-upgrade.service]
+
+- name: Passwordless sudo for {{ yama_user }}
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/90-{{ yama_user }}-nopasswd"
+    content: "{{ yama_user }} ALL=(ALL) NOPASSWD:ALL\n"
+    mode: "0440"
+    validate: visudo -cf %s
+  when: sudo_nopasswd | bool

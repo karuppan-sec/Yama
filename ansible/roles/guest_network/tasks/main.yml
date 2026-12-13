@@ -1,0 +1,131 @@
+# Rule: analysis guests must NEVER reach the internet directly.
+# Allowed per analysis: no network ("none", the default) or Tor. A VPN route comes later.
+#
+# Three layers enforce it:
+#  1. libvirt's bridge is isolated (no NAT/forwarding) and runs no DNS, so nothing leaves the host on its own.
+#  2. ufw refuses to route anything, as a second lock on forwarding.
+#  3. CAPE's routing.conf keeps the direct "internet" route off; the Tor route sends the guest's TCP and DNS
+#     into the local Tor daemon (cape-rooter redirects them on virbr0).
+
+# --- 1. isolated bridge --------------------------------------------------------------------
+- name: Current libvirt network definition
+  ansible.builtin.command: virsh -c qemu:///system net-dumpxml default
+  register: netxml
+  changed_when: false
+
+- name: Isolated network definition
+  ansible.builtin.copy:
+    dest: /etc/libvirt/yama-guest-net.xml
+    mode: "0644"
+    content: |
+      <network>
+        <name>default</name>
+        <bridge name='virbr0' stp='on' delay='0'/>
+        <dns enable='no'/>
+        <ip address='{{ cape.vm_network }}.1' netmask='255.255.255.0'>
+          <dhcp><range start='{{ cape.vm_network }}.200' end='{{ cape.vm_network }}.254'/></dhcp>
+        </ip>
+      </network>
+
+- name: Make the guest network isolated (no NAT to the internet, no DNS forwarding)
+  ansible.builtin.shell: |
+    set -e
+    running=$(virsh -c qemu:///system list --name | grep -v '^$' || true)
+    [ -z "$running" ] || { echo "VMs running: $running; stop them first"; exit 1; }
+    virsh -c qemu:///system net-destroy default >/dev/null 2>&1 || true
+    virsh -c qemu:///system net-undefine default
+    virsh -c qemu:///system net-define /etc/libvirt/yama-guest-net.xml
+    virsh -c qemu:///system net-autostart default
+    virsh -c qemu:///system net-start default
+  when: "'<forward' in netxml.stdout or \"<dns enable='no'/>\" not in netxml.stdout"
+  notify: Restart Tor
+
+# --- 2. no routing through the host ----------------------------------------------------------
+- name: ufw never routes guest traffic
+  community.general.ufw:
+    default: deny
+    direction: routed
+
+# --- 3. Tor for the "tor" route ------------------------------------------------------------
+- name: Tor
+  ansible.builtin.apt: { name: tor }
+
+# cape2.sh writes its own TransPort/DNSPort lines into torrc; two binds to the same port stop Tor at boot.
+- name: Comment out torrc listeners outside the Yama block
+  ansible.builtin.replace:
+    path: /etc/tor/torrc
+    regexp: '^(TransPort|DNSPort)\s+(?!.*# yama)(.*)$'
+    replace: '#\1 \2  # disabled by Yama installer'
+  notify: Restart Tor
+
+- name: Tor transparent proxy and DNS on the guest bridge only
+  ansible.builtin.blockinfile:
+    path: /etc/tor/torrc
+    marker: "# {mark} Yama: CAPE tor route"
+    block: |
+      TransPort {{ cape.vm_network }}.1:{{ tor_trans_port }}  # yama
+      DNSPort {{ cape.vm_network }}.1:{{ tor_dns_port }}  # yama
+      VirtualAddrNetworkIPv4 10.192.0.0/10
+      AutomapHostsOnResolve 1
+      SocksPort 0
+      # With no SOCKS port Tor otherwise goes dormant and never bootstraps (seen on Yama 2026-12-13).
+      DormantCanceledByStartup 1
+  notify: Restart Tor
+
+- name: Start Tor only once virbr0 has its address
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/tor@default.service.d/10-yama-virbr0.conf
+    mode: "0644"
+    content: |
+      [Unit]
+      After=libvirtd.service network-online.target
+      Wants=libvirtd.service
+      [Service]
+      ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip -4 addr show virbr0 2>/dev/null | grep -q "{{ cape.vm_network }}.1/" && exit 0; sleep 2; done; exit 1'
+      Restart=on-failure
+      RestartSec=10
+  notify: Restart Tor
+
+- name: Guests may reach Tor's ports on the host (only on virbr0)
+  community.general.ufw:
+    rule: allow
+    interface: virbr0
+    direction: in
+    from_ip: "{{ cape.vm_network }}.0/24"
+    to_ip: "{{ cape.vm_network }}.1"
+    port: "{{ item.port | string }}"
+    proto: "{{ item.proto }}"
+    comment: "CAPE tor route: {{ item.what }}"
+  loop:
+    - { port: "{{ tor_trans_port }}", proto: tcp, what: TransPort }
+    - { port: "{{ tor_dns_port }}", proto: udp, what: DNSPort }
+
+- name: CAPE routing - direct internet off, default no network, Tor route on virbr0
+  community.general.ini_file:
+    path: /opt/CAPEv2/conf/routing.conf
+    section: "{{ item.s }}"
+    option: "{{ item.k }}"
+    value: "{{ item.v }}"
+    backup: true
+  loop:
+    - { s: routing, k: route, v: none }
+    - { s: routing, k: internet, v: none }
+    - { s: tor, k: enabled, v: "yes" }
+    - { s: tor, k: interface, v: virbr0 }
+    - { s: tor, k: proxyport, v: "{{ tor_trans_port }}" }
+    - { s: tor, k: dnsport, v: "{{ tor_dns_port }}" }
+  notify: Restart CAPE routing
+
+- name: Apply pending Tor/CAPE restarts now
+  ansible.builtin.meta: flush_handlers
+
+- name: Tor running
+  ansible.builtin.systemd: { name: tor@default, state: started, enabled: true, daemon_reload: true }
+
+- name: Wait for Tor to finish bootstrapping (up to 5 min)
+  ansible.builtin.shell: journalctl -u tor@default -b -o cat | grep -q 'Bootstrapped 100%'
+  register: tor_boot
+  until: tor_boot.rc == 0
+  retries: 30
+  delay: 10
+  changed_when: false

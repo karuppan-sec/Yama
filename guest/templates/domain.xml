@@ -1,0 +1,51 @@
+<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
+  <name>@@NAME@@</name>
+  <memory unit='GiB'>@@MEM_GIB@@</memory>
+  <vcpu placement='static'>@@VCPUS@@</vcpu>
+  <sysinfo type='smbios'>
+    <bios><entry name='vendor'>American Megatrends Inc.</entry><entry name='version'>3204</entry><entry name='date'>05/17/2021</entry></bios>
+    <system><entry name='manufacturer'>ASUSTeK COMPUTER INC.</entry><entry name='product'>System Product Name</entry><entry name='version'>System Version</entry><entry name='serial'>@@SYS_SERIAL@@</entry><entry name='family'>To be filled by O.E.M.</entry></system>
+    <baseBoard><entry name='manufacturer'>ASUSTeK COMPUTER INC.</entry><entry name='product'>PRIME B450M-A</entry><entry name='version'>Rev X.0x</entry><entry name='serial'>@@BOARD_SERIAL@@</entry></baseBoard>
+  </sysinfo>
+  <os><type arch='x86_64' machine='q35'>hvm</type><smbios mode='sysinfo'/><boot dev='hd'/><boot dev='cdrom'/></os>
+  <features><acpi/><apic/><kvm><hidden state='on'/></kvm><vmport state='off'/></features>
+  <!-- CPU model is set below via qemu:commandline so the brand string can be a desktop Ryzen (host-passthrough off) -->
+  <cpu><topology sockets='1' dies='1' cores='@@VCPUS@@' threads='1'/></cpu>
+  <!-- Windows keeps the RTC in local time: offset it to the guest's time zone regardless of the host's UTC -->
+  <clock offset='variable' adjustment='@@CLOCK_ADJUST@@' basis='utc'><timer name='rtc' tickpolicy='catchup'/><timer name='pit' tickpolicy='delay'/><timer name='hpet' present='no'/></clock>
+  <on_poweroff>destroy</on_poweroff><on_reboot>restart</on_reboot><on_crash>destroy</on_crash>
+  <pm><suspend-to-mem enabled='no'/><suspend-to-disk enabled='no'/></pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <!-- type='file' (not 'volume'): virt-aa-helper can't resolve pool volumes into the AppArmor profile -->
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='none' discard='unmap'/>
+      <source file='@@DISK@@'/>
+      <target dev='sda' bus='sata'/>
+      <serial>@@DISK_SERIAL@@</serial>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='@@WIN_ISO@@'/>
+      <target dev='sdb' bus='sata'/><readonly/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='@@PREP_ISO@@'/>
+      <target dev='sdc' bus='sata'/><readonly/>
+    </disk>
+    <interface type='network'>
+      <mac address='@@MAC@@'/>
+      <source network='default'/>
+      <model type='e1000e'/>
+    </interface>
+    <input type='tablet' bus='usb'/>
+    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>
+    <video><model type='vga' vram='16384' heads='1'/></video>
+    <memballoon model='none'/>
+  </devices>
+  <qemu:commandline>
+    <qemu:arg value='-cpu'/>
+    <qemu:arg value='@@CPU_ARG@@'/>
+  </qemu:commandline>
+</domain>

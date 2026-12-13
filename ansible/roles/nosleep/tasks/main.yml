@@ -1,0 +1,21 @@
+- name: logind ignores lid, sleep keys and idle
+  ansible.builtin.copy:
+    dest: /etc/systemd/logind.conf.d/10-yama-lid.conf
+    mode: "0644"
+    content: |
+      [Login]
+      HandleLidSwitch=ignore
+      HandleLidSwitchExternalPower=ignore
+      HandleLidSwitchDocked=ignore
+      HandleSuspendKey=ignore
+      HandleHibernateKey=ignore
+      IdleAction=ignore
+  register: logind
+
+- name: Reload logind without dropping sessions
+  ansible.builtin.command: systemctl kill -s HUP systemd-logind
+  when: logind.changed
+
+- name: Mask every sleep target
+  ansible.builtin.systemd: { name: "{{ item }}", masked: true }
+  loop: [sleep.target, suspend.target, hibernate.target, hybrid-sleep.target, suspend-then-hibernate.target]

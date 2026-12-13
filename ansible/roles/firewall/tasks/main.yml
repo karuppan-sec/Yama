@@ -1,0 +1,30 @@
+- name: Allow SSH from the trusted networks
+  community.general.ufw:
+    rule: allow
+    src: "{{ item }}"
+    port: "22"
+    proto: tcp
+    comment: Yama SSH
+  loop: "{{ ssh_allowed_cidrs }}"
+
+- name: Deny everything else inbound, allow outbound, enable
+  community.general.ufw:
+    state: enabled
+    default: "{{ item.policy }}"
+    direction: "{{ item.dir }}"
+  loop:
+    - { dir: incoming, policy: deny }
+    - { dir: outgoing, policy: allow }
+
+# Analysis VMs must reach CAPE's result server on the libvirt bridge, or reports come back empty
+# (seen on the first Yama host: "[UFW BLOCK] ... DPT=2042"). This is the only inbound rule they need.
+- name: Let analysis VMs reach the CAPE result server
+  community.general.ufw:
+    rule: allow
+    interface: virbr0
+    direction: in
+    from_ip: "{{ cape.vm_network }}.0/24"
+    to_ip: "{{ cape.vm_network }}.1"
+    port: "{{ cape.resultserver_port | default(62743) | string }}"
+    proto: tcp
+    comment: CAPE resultserver

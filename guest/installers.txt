@@ -1,0 +1,13 @@
+# Apps installed into every guest. Downloaded once on the host into <data>/guests/cache and copied
+# onto the guest's prep CD. Format: file  sha256|-  url
+#   sha256 "-" = rolling "latest" link; checked only by HTTPS, and the hash is logged.
+# The pinned hashes are the files the first Yama guest (win10-01, 2026-12-10) was built with.
+7z2601-x64.exe                        d64a0468f5b5b0b0fc5b2188450bcd655b70809d97b1c4535f2884635094377d  https://www.7-zip.org/a/7z2601-x64.exe
+python-3.12.10.exe                    fdfe385b94f5b8785a0226a886979527fd26eb65defdbf29992fd22cc4b0e31e  https://www.python.org/ftp/python/3.12.10/python-3.12.10.exe
+vc_redist.x64.exe                     -  https://aka.ms/vs/17/release/vc_redist.x64.exe
+vc_redist.x86.exe                     -  https://aka.ms/vs/17/release/vc_redist.x86.exe
+Firefox-Setup.exe                     -  https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US
+# Optional (726 MB): set guest.acrobat: false to skip.
+AcroRdrDCx642600322210_en_US.exe      10565a86df869c4f6f5071d8d198d6a322a23acf0aa443966c07104b2e97b209  https://ardownload2.adobe.com/pub/adobe/acrobat/win/AcrobatDC/2600322210/AcroRdrDCx642600322210_en_US.exe
+# Pillow for the agent's screenshots: fetched with pip download (win32 / CPython 3.12 wheel).
+pillow-13.0.0-cp312-cp312-win32.whl   02464da86f561f410e13b061ec37c3068a9cb557a095494157742d07b3c24a27  pip:pillow==13.0.0

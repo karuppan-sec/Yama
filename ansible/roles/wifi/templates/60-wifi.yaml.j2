@@ -1,0 +1,9 @@
+# Written by the Yama installer
+network:
+  version: 2
+  wifis:
+    {{ wif.stdout }}:
+      dhcp4: true
+      access-points:
+        "{{ wifi.ssid }}":
+          password: "{{ wifi.password }}"

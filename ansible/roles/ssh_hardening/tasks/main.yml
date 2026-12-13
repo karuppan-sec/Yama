@@ -1,0 +1,32 @@
+- name: OpenSSH server
+  ansible.builtin.apt: { name: openssh-server }
+
+- name: Authorized keys for {{ yama_user }}
+  ansible.posix.authorized_key:
+    user: "{{ yama_user }}"
+    key: "{{ item }}"
+  loop: "{{ ssh_authorized_keys }}"
+
+- name: Key-only SSH, no root, only {{ yama_user }}
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-yama-hardening.conf
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+    content: |
+      # Written by the Yama installer
+      PubkeyAuthentication yes
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      AllowUsers {{ yama_user }}
+      MaxAuthTries 3
+      X11Forwarding no
+  register: sshd_cfg
+
+- name: Whole sshd config still valid
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false
+
+- name: Restart SSH (existing sessions stay up)
+  ansible.builtin.systemd: { name: ssh, state: restarted, enabled: true }
+  when: sshd_cfg.changed

@@ -1,0 +1,15 @@
+# The installer script from the first Yama host, kept as-is: it writes /usr/local/sbin/yama-screen-watch,
+# /usr/local/sbin/yama-raven and the yama-screen-watch service. Re-run only when the script changes.
+- name: Folder for Yama helper scripts
+  ansible.builtin.file: { path: /usr/local/lib/yama, state: directory, mode: "0755" }
+
+- name: Screen watcher installer
+  ansible.builtin.copy:
+    src: ssh-screen-notify.sh
+    dest: /usr/local/lib/yama/ssh-screen-notify.sh
+    mode: "0755"
+  register: sw
+
+- name: Install / update the screen watcher (banner on SSH login, raven, then screen off)
+  ansible.builtin.command: bash /usr/local/lib/yama/ssh-screen-notify.sh
+  when: sw.changed

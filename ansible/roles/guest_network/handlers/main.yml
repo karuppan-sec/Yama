@@ -1,0 +1,7 @@
+- name: Restart Tor
+  ansible.builtin.systemd: { name: tor@default, state: restarted, daemon_reload: true }
+
+- name: Restart CAPE routing
+  ansible.builtin.systemd: { name: "{{ item }}", state: restarted }
+  loop: [cape-rooter, cape]
+  failed_when: false   # cape.service stays off until a guest exists
