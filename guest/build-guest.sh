@@ -2,7 +2,7 @@
 # Yama stage 2: build a hardened Windows analysis VM from YOUR Windows ISO and register it with CAPE.
 #
 #   sudo ./guest/build-guest.sh --iso /path/to/Win10_22H2_x64.iso        # everything (about 40 min)
-#   sudo ./guest/build-guest.sh --iso ... --step define                  # one step: prep|iso|define|install|wait|finalize|snapshot|register|test
+#   sudo ./guest/build-guest.sh --iso ... --step define                  # one step: prep|iso|define|install|wait|finalize|snapshot|register|test|harden
 #   sudo ./guest/build-guest.sh --iso ... --from install                 # resume from a step
 #   sudo ./guest/build-guest.sh --iso ... --rebuild                      # wipe and rebuild a finished guest
 #
@@ -42,7 +42,7 @@ CAPE=/opt/CAPEv2
 mkdir -p "$W" "$B" "$CACHE" "$STATE" "$G_DATA/iso"; chmod 700 "$STATE"
 exec > >(tee -a "$W/build.log") 2>&1
 
-STEPS=(prep iso define install wait finalize snapshot register test)
+STEPS=(prep iso define install wait finalize snapshot register test harden)
 run_step() {  # decide whether a step runs under --step / --from
   local s=$1
   [ -n "$ONLY" ] && { [ "$s" = "$ONLY" ]; return; }
@@ -56,8 +56,8 @@ facts() {
   [ -s "$STATE/password" ] || (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 16 > "$STATE/password")
   if [ ! -s "$STATE/identity" ]; then
     hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
-    num() { tr -dc 0-9 </dev/urandom | head -c "$1"; }
-    alnum() { tr -dc A-Z0-9 </dev/urandom | head -c "$1"; }
+    num() { head -c 4096 /dev/urandom | LC_ALL=C tr -dc 0-9 | cut -c1-"$1"; }   # no early-closed pipe: SIGPIPE kills it under systemd
+    alnum() { head -c 4096 /dev/urandom | LC_ALL=C tr -dc A-Z0-9 | cut -c1-"$1"; }
     m=$(hex 3); cname="$G_COMPUTERNAME"; [ "$cname" = auto ] && cname="DESKTOP-$(alnum 7)"
     cat > "$STATE/identity" <<ID
 YAMA_MAC=00:1b:21:${m:0:2}:${m:2:2}:${m:4:2}
@@ -252,7 +252,7 @@ step_register() {
 step_test() {
   log "test: submitting a harmless file (7-Zip installer) and waiting for its report"
   local sample; sample=$(ls "$CACHE"/7z*-x64.exe | head -1)
-  local out; out=$(sudo -u cape -H bash -c "cd $CAPE && poetry run python utils/submit.py --machine $G_NAME --timeout 120 '$sample'" 2>&1 || true)
+  local out; out=$(sudo -u cape -H bash -c "cd $CAPE && /usr/local/bin/uv run --no-sync python utils/submit.py --machine $G_NAME --timeout 120 '$sample'" 2>&1 || true)
   echo "$out" | tail -2
   local id; id=$(echo "$out" | grep -oE 'task with ID #?[0-9]+' | grep -oE '[0-9]+$' | tail -1)
   [ -n "$id" ] || die "submission failed (see above)"
@@ -262,7 +262,6 @@ step_test() {
       local n; n=$(python3 -c "import json;d=json.load(open('$r'));print(len(d.get('behavior',{}).get('processes',[])))")
       [ "$n" -gt 0 ] || die "task $id reported, but with no behaviour: guest can't reach the result server? (check ufw)"
       log "task $id OK: $n processes monitored"
-      date -Is > "$STATE/done"; date -Is > /var/lib/yama-install/guest.done
       return 0
     fi
     sleep 30
@@ -270,9 +269,17 @@ step_test() {
   die "task $id: no report after 20 min"
 }
 
+step_harden() {  # disguise the hardware and rebuild the snapshot (ansible role guest_harden installs it)
+  [ -x /usr/local/sbin/yama-harden-guest ] || { log "harden: skipped (yama-harden-guest not installed)"; return 0; }
+  log "harden: making $G_NAME look like real hardware (about 35 min)"
+  /usr/local/sbin/yama-harden-guest "$G_NAME" || die "hardening failed: /var/lib/yama-harden/$G_NAME/last.log"
+}
+
 # ---------------------------------------------------------------------------------------------
 log "=== build-guest $G_NAME start ==="
 facts
 inspect_iso
 for s in "${STEPS[@]}"; do run_step "$s" && "step_$s"; done
-log "=== $G_NAME ready: snapshot 'clean', registered with CAPE. Web UI: ssh -L 8000:127.0.0.1:8000 <host>, then http://localhost:8000 ==="
+# Done only once every step through hardening has run (the Windows app waits for this file).
+if [ -z "$ONLY" ]; then date -Is > "$STATE/done"; date -Is > /var/lib/yama-install/guest.done; fi
+log "=== $G_NAME ready and registered with CAPE. Web UI: ssh -L 8000:127.0.0.1:8000 <host>, then http://localhost:8000 ==="

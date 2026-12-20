@@ -1,6 +1,9 @@
 # Rule: analysis guests must NEVER reach the internet directly.
 # Allowed per analysis: no network ("none", the default) or Tor. A VPN route comes later.
 #
+# Guests also can't reach each other: every port on the bridge is isolated (set on the network, not on
+# each VM, because reverting a CAPE snapshot restores the VM's old definition).
+#
 # Three layers enforce it:
 #  1. libvirt's bridge is isolated (no NAT/forwarding) and runs no DNS, so nothing leaves the host on its own.
 #  2. ufw refuses to route anything, as a second lock on forwarding.
@@ -21,6 +24,7 @@
       <network>
         <name>default</name>
         <bridge name='virbr0' stp='on' delay='0'/>
+        <port isolated='yes'/>
         <dns enable='no'/>
         <ip address='{{ cape.vm_network }}.1' netmask='255.255.255.0'>
           <dhcp><range start='{{ cape.vm_network }}.200' end='{{ cape.vm_network }}.254'/></dhcp>
@@ -37,7 +41,7 @@
     virsh -c qemu:///system net-define /etc/libvirt/yama-guest-net.xml
     virsh -c qemu:///system net-autostart default
     virsh -c qemu:///system net-start default
-  when: "'<forward' in netxml.stdout or \"<dns enable='no'/>\" not in netxml.stdout"
+  when: "'<forward' in netxml.stdout or \"<dns enable='no'/>\" not in netxml.stdout or \"<port isolated='yes'/>\" not in netxml.stdout"
   notify: Restart Tor
 
 # --- 2. no routing through the host ----------------------------------------------------------
@@ -72,6 +76,9 @@
       DormantCanceledByStartup 1
   notify: Restart Tor
 
+- name: Tor unit drop-in folder
+  ansible.builtin.file: { path: "/etc/systemd/system/tor@default.service.d", state: directory, mode: "0755" }
+
 - name: Start Tor only once virbr0 has its address
   ansible.builtin.copy:
     dest: /etc/systemd/system/tor@default.service.d/10-yama-virbr0.conf
@@ -86,7 +93,9 @@
       RestartSec=10
   notify: Restart Tor
 
-- name: Guests may reach Tor's ports on the host (only on virbr0)
+# Guests reach Tor's ports only when cape-rooter has redirected them there (a Tor-route analysis).
+# A static allow would let an offline guest talk to Tor's DNS port directly (found in the 2026-12-14 review).
+- name: Remove the old static Tor allows
   community.general.ufw:
     rule: allow
     interface: virbr0
@@ -95,10 +104,20 @@
     to_ip: "{{ cape.vm_network }}.1"
     port: "{{ item.port | string }}"
     proto: "{{ item.proto }}"
-    comment: "CAPE tor route: {{ item.what }}"
+    delete: true
   loop:
-    - { port: "{{ tor_trans_port }}", proto: tcp, what: TransPort }
-    - { port: "{{ tor_dns_port }}", proto: udp, what: DNSPort }
+    - { port: "{{ tor_trans_port }}", proto: tcp }
+    - { port: "{{ tor_dns_port }}", proto: udp }
+
+- name: Tor's ports only for packets cape-rooter redirected (Tor route)
+  ansible.builtin.blockinfile:
+    path: /etc/ufw/before.rules
+    marker: "# {mark} yama: Tor only for redirected (Tor-route) guests"
+    insertbefore: "^# allow all on loopback"
+    block: |
+      -A ufw-before-input -i virbr0 -p tcp --dport {{ tor_trans_port }} -m conntrack --ctstate DNAT -j ACCEPT
+      -A ufw-before-input -i virbr0 -p udp --dport {{ tor_dns_port }} -m conntrack --ctstate DNAT -j ACCEPT
+  notify: Reload ufw
 
 - name: CAPE routing - direct internet off, default no network, Tor route on virbr0
   community.general.ini_file:

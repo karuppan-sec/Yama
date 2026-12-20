@@ -1,4 +1,18 @@
-- name: logind ignores lid, sleep keys and idle
+# Laptops only get the lid/sleep-key settings: a server has no lid. Detected from the DMI chassis type
+# (8 portable, 9 laptop, 10 notebook, 14 sub-notebook, 31 convertible, 32 detachable) or a lid switch.
+- name: Is this a laptop?
+  ansible.builtin.shell: |
+    t=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || echo 0)
+    case "$t" in 8|9|10|14|31|32) echo yes; exit 0;; esac
+    ls /proc/acpi/button/lid/*/state >/dev/null 2>&1 && echo yes || echo no
+  register: is_laptop
+  changed_when: false
+
+- name: logind drop-in folder (missing on a fresh install)
+  ansible.builtin.file: { path: /etc/systemd/logind.conf.d, state: directory, mode: "0755" }
+  when: is_laptop.stdout == 'yes'
+
+- name: logind ignores lid, sleep keys and idle (laptop)
   ansible.builtin.copy:
     dest: /etc/systemd/logind.conf.d/10-yama-lid.conf
     mode: "0644"
@@ -11,11 +25,13 @@
       HandleHibernateKey=ignore
       IdleAction=ignore
   register: logind
+  when: is_laptop.stdout == 'yes'
 
 - name: Reload logind without dropping sessions
   ansible.builtin.command: systemctl kill -s HUP systemd-logind
   when: logind.changed
 
+# On any machine: a sandbox host must never suspend mid-analysis.
 - name: Mask every sleep target
   ansible.builtin.systemd: { name: "{{ item }}", masked: true }
   loop: [sleep.target, suspend.target, hibernate.target, hybrid-sleep.target, suspend-then-hibernate.target]

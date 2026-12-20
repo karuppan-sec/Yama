@@ -18,7 +18,7 @@ function ramp(n: number): (number[] | null)[] {
 const PAL = ramp(30)
 const MAX = PAL.length - 1
 
-export function PixelFire({ cols, rows, active, fps = 24, decay = 2 }: { cols: number; rows: number; active: boolean; fps?: number; decay?: number }) {
+export function PixelFire({ cols, rows, active, fps = 24, decay = 2, heat = MAX }: { cols: number; rows: number; active: boolean; fps?: number; decay?: number; heat?: number }) {
   const ref = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     const cv = ref.current
@@ -28,7 +28,7 @@ export function PixelFire({ cols, rows, active, fps = 24, decay = 2 }: { cols: n
     const w = cols, h = rows, f = new Float32Array(w * h), img = ctx.createImageData(w, h)
     let sparks: { x: number; y: number; life: number }[] = []
     function step() {
-      for (let x = 0; x < w; x++) f[(h - 1) * w + x] = MAX
+      for (let x = 0; x < w; x++) f[(h - 1) * w + x] = heat
       for (let x = 0; x < w; x++) for (let y = 1; y < h; y++) {
         const src = y * w + x, v = f[src]
         if (!v) { f[src - w] = 0; continue }
@@ -59,6 +59,6 @@ export function PixelFire({ cols, rows, active, fps = 24, decay = 2 }: { cols: n
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [active, cols, rows, fps, decay])
+  }, [active, cols, rows, fps, decay, heat])
   return <canvas ref={ref} width={cols} height={rows} className="pixel-fire" />
 }

@@ -95,7 +95,7 @@ export function SubmitPage() {
     }
   }
 
-  const summary = `${mode === 'url' ? 'edge · ' : mode === 'code' ? `${lang.toLowerCase()} · ` : ''}${opts.liveDesktop ? 'interactive · until you end it' : `${opts.timeoutSec / 60} min`} · ${opts.route === 'tor' ? 'via tor' : 'no network'}`
+  const summary = `${mode === 'url' ? 'edge · ' : mode === 'code' ? `${lang.toLowerCase()} · ` : ''}${opts.liveDesktop ? `interactive${mode === 'file' && opts.manualStart ? ' · you start it' : ''} · until you end it` : `${opts.timeoutSec / 60} min`} · ${opts.route === 'tor' ? 'via tor' : 'no network'}`
 
   return (
     <div className="page">
@@ -123,7 +123,7 @@ export function SubmitPage() {
                   onDrop={(e) => { e.preventDefault(); setDragging(false); const f = e.dataTransfer.files[0]; if (f) setFile(f) }}
                 >
                   <span className="t">{file ? file.name : 'Drop a sample here'}</span>
-                  <span className="m">{file ? `${(file.size / 1024).toFixed(0)} KB · click to change` : 'EXE · DLL · DOCM · XLSM · PDF · LNK · ISO · ZIP ≤ 200 MB'}</span>
+                  <span className="m">{file ? `${(file.size / 1024).toFixed(0)} KB · click to change` : 'EXE · DLL · DOCM · XLSM · PDF · LNK · ISO · ZIP ≤ 1 GB'}</span>
                   <input ref={fileInput} type="file" hidden onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
                 </label>
                 <label className="field">
@@ -158,6 +158,9 @@ export function SubmitPage() {
 
           <div className="options up d4">
             <label className="inline"><input type="checkbox" checked={opts.liveDesktop} onChange={(e) => setOpts({ ...opts, liveDesktop: e.target.checked })} /> Interactive</label>
+            {mode === 'file' && opts.liveDesktop && (
+              <label className="inline" title="The sample waits on the guest's Desktop until you double-click it"><input type="checkbox" checked={!!opts.manualStart} onChange={(e) => setOpts({ ...opts, manualStart: e.target.checked })} /> I'll start it myself</label>
+            )}
             <label>Run time
               {opts.liveDesktop ? (
                 <span className="fixed" title="An interactive run lasts until you end it">Until I end it</span>

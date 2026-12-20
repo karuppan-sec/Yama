@@ -1,4 +1,4 @@
-import { busyMessage, DEFAULT_TIMEOUT_SEC, verdictFor, type Busy, type Me, type Report, type Run, type RunOptions, type Signature, type Submission, type Task, type YamaApi } from './types'
+import { busyMessage, DEFAULT_TIMEOUT_SEC, verdictFor, type Busy, type Guest, type Me, type Report, type Run, type RunOptions, type Signature, type Submission, type Task, type User, type YamaApi } from './types'
 
 // Simulated analyses so the UI can be developed and demoed without Yama.
 // A timed run is compressed to RUN_MS. Interactive runs keep running until end() is called.
@@ -61,6 +61,16 @@ function allRuns(): Run[] {
   return [...live, ...HISTORY.filter((h) => !tasks.has(h.id))].filter((r) => !removed.has(r.id)).sort((a, b) => b.id - a.id)
 }
 
+const USERS: User[] = [
+  { id: 1, username: 'admin', role: 'admin', active: true, quota: null, used: 1 },
+  { id: 2, username: 'analyst1', role: 'analyst', active: true, quota: 10, used: 2 },
+]
+
+const MOCK_GUESTS: Guest[] = [
+  { name: 'win10-01', label: 'win10-01', ip: '192.168.122.101', snapshot: 'clean', locked: false, busy: false, job: null },
+  { name: 'win10-02', label: 'win10-02', ip: '192.168.122.102', snapshot: 'clean', locked: false, busy: false, job: null },
+]
+
 export const mockApi: YamaApi = {
   mode: 'mock',
 
@@ -82,6 +92,24 @@ export const mockApi: YamaApi = {
     return allRuns().filter((r) => me?.admin || r.user === me?.user)
   },
   async remove(id: number) { removed.add(id); tasks.delete(id) },
+  async users() { return USERS.map((u) => ({ ...u })) },
+  async addUser(u) {
+    if (USERS.some((x) => x.username === u.username)) throw new Error('That username is taken.')
+    USERS.push({ id: USERS.length + 1, username: u.username, role: u.role, quota: u.quota, active: true, used: 0 })
+  },
+  async updateUser(id, change) {
+    const { password: _unused, ...rest } = change
+    Object.assign(USERS.find((u) => u.id === id)!, rest)
+  },
+
+  async guests() { return MOCK_GUESTS.map((g) => ({ ...g, job: g.job && { ...g.job } })) },
+  async guestLog(name: string) { return [`${new Date().toISOString().slice(0, 19)} demo: no real log for ${name}`] },
+  async guestAction(name: string, action: 'harden' | 'rollback') {
+    const g = MOCK_GUESTS.find((x) => x.name === name)
+    if (!g) throw new Error(`No guest called ${name}.`)
+    const now = Math.floor(Date.now() / 1000)
+    g.job = { state: 'done', message: action === 'harden' ? `Hardened (demo). ${name} now starts from clean-demo.` : 'Rolled back (demo).', step: 'Done', step_no: 9, steps: 9, snapshot: 'clean-demo', started: now, updated: now }
+  },
 
   async submit(sub: Submission, opts: RunOptions) {
     const full = busyMessage(await mockApi.busy())
@@ -123,6 +151,8 @@ export const mockApi: YamaApi = {
   },
 
   async endState() { return { state: 'reverted' } },
+
+  async progress() { return null },
 
   rawReportUrl() { return null },
 }

@@ -1,0 +1,8 @@
+[Unit]
+Description=Yama: harden guest %i and rebuild its clean snapshot
+After=libvirtd.service virtqemud.service cape.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/yama-harden-guest %i
+TimeoutStartSec=infinity

@@ -1,0 +1,18 @@
+[Unit]
+Description=Yama UI helper API (who am I, busy sandboxes, runs, ownership checks) on 127.0.0.1:8010
+After=network.target cape-web.service
+
+[Service]
+User=cape
+Group=cape
+WorkingDirectory=/opt/CAPEv2/web
+EnvironmentFile=-/opt/CAPEv2/conf/cape-web.env
+EnvironmentFile=-/opt/CAPEv2/custom/conf/cape-web.env
+Environment=PYTHONPATH=/usr/local/lib/yama-ui
+ExecStart=/usr/local/bin/uv run --no-sync granian --interface wsgi --host 127.0.0.1 --port 8010 --workers 1 --blocking-threads 4 yama_ui_api:app
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

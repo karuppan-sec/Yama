@@ -55,103 +55,65 @@
   changed_when: false
   failed_when: false
 
-- name: Join the tailnet (no DNS/route changes, no exit node, no Tailscale SSH)
-  ansible.builtin.command: >-
-    tailscale up --hostname={{ remote_access.hostname }} --accept-dns=false --accept-routes=false --ssh=false
-    {{ ('--auth-key=' ~ remote_access.authkey) if remote_access.authkey else '' }} --timeout=10m
+# nodivert: Tailscale doesn't insert its own accept rules ahead of ufw, so ufw decides what the tailnet
+# may reach (2026-12-14 review: with the default, every port on the host was open to the tailnet).
+- name: Join the tailnet (no DNS/route changes, no exit node, no Tailscale SSH; ufw stays in charge)
+  ansible.builtin.shell: |
+    set -u
+    flags="--hostname={{ remote_access.hostname }} --accept-dns=false --accept-routes=false --ssh=false --netfilter-mode=nodivert"
+    if [ -n "${TS_AUTHKEY:-}" ]; then exec tailscale up $flags --auth-key="$TS_AUTHKEY" --timeout=5m; fi
+    # No auth key: print the sign-in link into the install log (the Windows app shows it), then wait.
+    out=$(mktemp); (tailscale up $flags --timeout=20m >"$out" 2>&1 &)
+    for i in $(seq 1 60); do url=$(grep -o 'https://login.tailscale.com/[^ ]*' "$out" | head -1); [ -n "$url" ] && break; sleep 1; done
+    [ -n "${url:-}" ] && echo "YAMA-TAILSCALE-LOGIN $url" | tee -a /var/log/yama-install.log
+    for i in $(seq 1 240); do
+      tailscale status --json 2>/dev/null | grep -q '"BackendState": "Running"' && exit 0
+      sleep 5
+    done
+    echo "Tailscale sign-in was not completed within 20 minutes" >&2; exit 1
+  environment:
+    TS_AUTHKEY: "{{ remote_access.authkey }}"
   when: "'\"BackendState\": \"Running\"' not in ts_status.stdout"
   no_log: "{{ remote_access.authkey | length > 0 }}"
 
-- name: SSH over Tailscale
+- name: Already joined hosts move to nodivert too
+  ansible.builtin.command: tailscale set --netfilter-mode=nodivert
+  changed_when: false
+
+- name: From the tailnet only SSH, the CAPE admin page (443) and the analyst UI (8443)
   community.general.ufw:
     rule: allow
     interface: tailscale0
     direction: in
-    port: "22"
+    port: "{{ item.port }}"
     proto: tcp
-    comment: ssh over tailscale
+    comment: "{{ item.what }}"
+  loop:
+    - { port: "22", what: ssh over tailscale }
+    - { port: "443", what: CAPE admin over tailnet }
+    - { port: "8443", what: Yama UI over tailnet }
+
+- name: Tailscale direct connections
+  community.general.ufw: { rule: allow, port: "41641", proto: udp, comment: tailscale direct }
+
+- name: Drop tailnet addresses that don't arrive on tailscale0 (spoofing guard)
+  ansible.builtin.blockinfile:
+    path: "/etc/ufw/{{ item.f }}"
+    marker: "# {mark} yama: tailnet spoofing guard"
+    insertbefore: "^# allow all on loopback"
+    block: "-A {{ item.chain }} -s {{ item.net }} ! -i tailscale0 -j DROP"
+  loop:
+    - { f: before.rules, chain: ufw-before-input, net: 100.64.0.0/10 }
+    - { f: before6.rules, chain: ufw6-before-input, net: "fd7a:115c:a1e0::/48" }
+  register: ts_guard
+
+- name: Reload ufw
+  ansible.builtin.command: ufw reload
+  when: ts_guard.changed
 
 - name: Tailnet DNS name
   ansible.builtin.shell: tailscale status --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
   register: ts_name
   changed_when: false
 
-# --- CAPE web login (the UI stays on 127.0.0.1 and is published by tailscale serve) -------------
-- name: CAPE web settings
-  community.general.ini_file:
-    path: /opt/CAPEv2/conf/web.conf
-    section: "{{ item.s }}"
-    option: "{{ item.k }}"
-    value: "{{ item.v }}"
-    backup: true
-  loop:
-    - { s: web_auth, k: enabled, v: "yes" }
-    - { s: registration, k: email_confirmation, v: "no" }
-    - { s: general, k: behind_proxy, v: "yes" }
-    - { s: security, k: csrf_trusted_origins, v: "https://{{ ts_name.stdout }}" }
-  when: remote_access.cape_login | bool
-  register: webconf
-
-- name: CAPE UI listens on localhost only
-  ansible.builtin.lineinfile:
-    path: /opt/CAPEv2/conf/cape-web.env
-    regexp: '^GRANIAN_HOST='
-    line: GRANIAN_HOST=127.0.0.1
-    create: true
-    owner: cape
-    group: cape
-    mode: "0644"
-  register: webenv
-
-- name: Django settings for a login behind HTTPS (no mail server)
-  ansible.builtin.blockinfile:
-    path: /opt/CAPEv2/web/web/local_settings.py
-    marker: "# {mark} Yama remote access"
-    create: true
-    owner: cape
-    group: cape
-    block: |
-      DEBUG = False
-      # No mail server: never set EMAIL_BACKEND alongside MAILERS.
-      MAILERS = {"default": {"BACKEND": "django.core.mail.backends.dummy.EmailBackend"}}
-      ACCOUNT_EMAIL_VERIFICATION = "none"
-      SOCIALACCOUNT_EMAIL_VERIFICATION = "none"
-      SESSION_COOKIE_SECURE = True
-      CSRF_COOKIE_SECURE = True
-  when: remote_access.cape_login | bool
-  register: djset
-
-- name: CAPE login database
-  ansible.builtin.shell: cd /opt/CAPEv2/web && sudo -u cape -H poetry run python manage.py migrate --noinput
-  when: remote_access.cape_login | bool and djset.changed
-
-- name: First CAPE admin (password kept root-only)
-  ansible.builtin.shell: |
-    set -e
-    pw=/root/cape-web-{{ remote_access.cape_admin }}-password
-    [ -s "$pw" ] && exit 0
-    (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20 > "$pw")
-    cd /opt/CAPEv2/web
-    sudo -u cape -H env DJANGO_SUPERUSER_PASSWORD="$(cat "$pw")" poetry run python manage.py createsuperuser \
-      --noinput --username {{ remote_access.cape_admin }} --email {{ remote_access.cape_admin }}@yama.local
-    echo CREATED
-  register: admin
-  changed_when: "'CREATED' in admin.stdout"
-  when: remote_access.cape_login | bool
-  no_log: true
-
-- name: Restart CAPE web
-  ansible.builtin.systemd: { name: cape-web, state: restarted }
-  when: webconf.changed or webenv.changed or djset.changed
-
-- name: Publish the CAPE UI on the tailnet only (HTTPS)
-  ansible.builtin.command: tailscale serve --bg --https=443 http://127.0.0.1:8000
-  when: remote_access.serve_cape_ui | bool
-  register: serve
-  changed_when: false
-  failed_when: serve.rc != 0 and 'not enabled' not in (serve.stderr | lower)
-
-- name: Tell the user if Serve still needs enabling
-  ansible.builtin.debug:
-    msg: "Enable HTTPS/Serve once in the Tailscale admin console, then re-run: sudo ./install.sh --tags remote"
-  when: remote_access.serve_cape_ui | bool and serve.rc != 0
+# CAPE login, Django settings and tailscale serve now live in the cape and yama_ui roles.

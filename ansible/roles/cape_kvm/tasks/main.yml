@@ -72,3 +72,31 @@
     virsh net-start default && echo STARTED
   register: net
   changed_when: "'STARTED' in net.stdout"
+
+# kvm-qemu.sh builds libvirt with qemu_user=root, so every guest's QEMU would run as root and a VM escape
+# would own the host. Run QEMU as an unprivileged user instead; AppArmor (per-VM profile) stays on.
+- name: Unprivileged QEMU user
+  ansible.builtin.user:
+    name: libvirt-qemu
+    system: true
+    group: kvm
+    home: /var/lib/libvirt
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: QEMU runs as libvirt-qemu:kvm, confined by AppArmor
+  ansible.builtin.lineinfile:
+    path: /etc/libvirt/qemu.conf
+    regexp: "{{ item.re }}"
+    line: "{{ item.line }}"
+    backup: true
+  loop:
+    - { re: '^#?\s*user\s*=', line: 'user = "libvirt-qemu"' }
+    - { re: '^#?\s*group\s*=', line: 'group = "kvm"' }
+    - { re: '^#?\s*security_driver\s*=', line: 'security_driver = "apparmor"' }
+  register: qemu_conf
+
+- name: Restart libvirt for the QEMU user change (running guests keep running)
+  ansible.builtin.shell: |
+    for s in virtqemud libvirtd; do systemctl is-active --quiet "$s" && systemctl restart "$s"; done; true
+  when: qemu_conf.changed

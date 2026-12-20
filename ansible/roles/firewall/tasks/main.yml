@@ -1,23 +1,11 @@
-- name: Allow SSH from the trusted networks
-  community.general.ufw:
-    rule: allow
-    src: "{{ item }}"
-    port: "22"
-    proto: tcp
-    comment: Yama SSH
-  loop: "{{ ssh_allowed_cidrs }}"
-
-- name: Deny everything else inbound, allow outbound, enable
-  community.general.ufw:
-    state: enabled
-    default: "{{ item.policy }}"
-    direction: "{{ item.dir }}"
-  loop:
-    - { dir: incoming, policy: deny }
-    - { dir: outgoing, policy: allow }
+# Two parts:
+#  - Sandbox containment (always): guests on virbr0 may reach the CAPE result server and nothing else on
+#    the host (Tor is allowed per packet by guest_network, only for Tor-route analyses).
+#  - Host lockdown (host_firewall, asked in the Windows app): every other inbound port closed, SSH only
+#    from ssh_allowed_cidrs. Without it, inbound stays open except from the guests.
 
 # Analysis VMs must reach CAPE's result server on the libvirt bridge, or reports come back empty
-# (seen on the first Yama host: "[UFW BLOCK] ... DPT=2042"). This is the only inbound rule they need.
+# (seen on the first Yama host: "[UFW BLOCK] ... DPT=2042").
 - name: Let analysis VMs reach the CAPE result server
   community.general.ufw:
     rule: allow
@@ -28,3 +16,29 @@
     port: "{{ cape.resultserver_port | default(62743) | string }}"
     proto: tcp
     comment: CAPE resultserver
+
+- name: Allow SSH from the trusted networks
+  community.general.ufw:
+    rule: allow
+    src: "{{ item }}"
+    port: "22"
+    proto: tcp
+    comment: Yama SSH
+  loop: "{{ ssh_allowed_cidrs }}"
+
+- name: Guests reach nothing else on the host (needed when inbound is otherwise open)
+  community.general.ufw:
+    rule: deny
+    interface: virbr0
+    direction: in
+    comment: Yama guests contained
+    delete: "{{ host_firewall | default(true) | bool }}"
+
+- name: Inbound default (deny when locked down, allow when the user said no), outbound allow, enable
+  community.general.ufw:
+    state: enabled
+    default: "{{ item.policy }}"
+    direction: "{{ item.dir }}"
+  loop:
+    - { dir: incoming, policy: "{{ 'deny' if host_firewall | default(true) | bool else 'allow' }}" }
+    - { dir: outgoing, policy: allow }

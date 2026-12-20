@@ -15,7 +15,7 @@ ExecStart=/usr/local/bin/uv run --no-sync python /usr/local/lib/yama-ctl/yamactl
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
-# CAPE settings.py talks to the rooter socket in /tmp (/tmp/cuckoo-rooter), so no private /tmp
+# PrivateTmp off: CAPE settings need the rooter socket at /tmp/cuckoo-rooter
 PrivateTmp=no
 ProtectSystem=full
 ProtectKernelTunables=yes

@@ -1,4 +1,4 @@
-import { busyMessage, CODE_LANGS, DEFAULT_TIMEOUT_SEC, SignedOut, verdictFor, type Busy, type Me, type Report, type Run, type RunOptions, type Submission, type Task, type TaskStatus, type YamaApi } from './types'
+import { busyMessage, CODE_LANGS, DEFAULT_TIMEOUT_SEC, SignedOut, verdictFor, type Busy, type Guest, type Me, type Report, type Run, type RunOptions, type Submission, type Task, type TaskStatus, type User, type YamaApi } from './types'
 
 // Talks to CAPEv2's REST API (apiv2) with the analyst's own CAPE login (session cookie + CSRF).
 // nginx on Yama only passes the calls below and checks that the run is the user's own (or that
@@ -68,11 +68,43 @@ function baseForm(opts: RunOptions): FormData {
   return f
 }
 
+// Where a dropped file lands in the guest. CAPE's default is %TEMP%, which no real user runs things
+// from; Downloads looks like a normal download. A manual start puts it on the Desktop instead
+// (CAPE's manual=1 copies the sample there and waits for the analyst to double-click it).
+function sampleOptions(form: FormData, opts: RunOptions) {
+  const manual = opts.liveDesktop && !!opts.manualStart
+  const extra = [manual ? 'curdir=%USERPROFILE%\\Desktop' : 'curdir=%USERPROFILE%\\Downloads']
+  if (manual) extra.push('manual=1')
+  const cur = form.get('options')
+  form.set('options', [cur, ...extra].filter(Boolean).join(','))
+}
+
 async function yama<T>(path: string): Promise<T> {
   const res = await fetch(`/yama-ui-api/${path}`, { credentials: 'same-origin', cache: 'no-store' })
   if (res.status === 401) signedOut()
   if (!res.ok) throw new Error(`Yama ${path} → HTTP ${res.status}`)
   return res.json() as Promise<T>
+}
+
+/** GET from yama-ctl (sandbox control service). */
+async function ctl<T>(path: string): Promise<T> {
+  const res = await fetch(`/yama-api/${path}`, { credentials: 'same-origin', cache: 'no-store' })
+  if (res.status === 401) signedOut()
+  if (!res.ok) {
+    const data = await res.json().catch(() => null)
+    throw new Error(String(data?.error_value || `Yama ${path} → HTTP ${res.status}`))
+  }
+  return res.json() as Promise<T>
+}
+
+/** POST to Yama's user admin, with Django's CSRF token. */
+async function yamaPost(path: string, body: unknown): Promise<void> {
+  const token = await freshCsrf('/accounts/login/')
+  const res = await fetch(`/yama-ui-api/${path}`, { method: 'POST', body: JSON.stringify(body), credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': token } })
+  if (res.status === 401) signedOut()
+  if (res.ok) return
+  const data = await res.json().catch(() => null)
+  throw new Error(String(data?.error_value || `Yama ${path} → HTTP ${res.status}`))
 }
 
 interface RawRun { id: number; status: string; user: string; target: string; interactive: boolean; added_on?: string; started_on?: string; completed_on?: string }
@@ -142,13 +174,35 @@ export const capeApi: YamaApi = {
     await call(`tasks/delete/${id}/`, { headers: { 'X-Yama-UI': '1' } })
   },
 
+  async users() {
+    const r = await yama<{ users: (User & { last_login: string | null })[] }>('users')
+    return r.users.map((u) => ({ ...u, lastLogin: u.last_login }))
+  },
+  addUser: (user) => yamaPost('users', user),
+  updateUser: (id, change) => yamaPost(`users/${id}`, change),
+
+  async guests() {
+    return (await ctl<{ guests: Guest[] }>('guests')).guests
+  },
+  async guestLog(name: string) {
+    return (await ctl<{ lines: string[] }>(`guests/${encodeURIComponent(name)}/log`)).lines
+  },
+  async guestAction(name: string, action: 'harden' | 'rollback') {
+    const token = await freshCsrf('/accounts/login/')
+    const res = await fetch(`/yama-api/guests/${encodeURIComponent(name)}/${action}`, { method: 'POST', body: JSON.stringify({ confirm: name }), credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': token } })
+    if (res.status === 401) signedOut()
+    if (res.ok) return
+    const data = await res.json().catch(() => null)
+    throw new Error(String(data?.error_value || `Yama guests → HTTP ${res.status}`))
+  },
+
   async submit(sub: Submission, opts: RunOptions) {
     // Never queue behind a full house: say who holds the sandboxes instead.
     const full = busyMessage(await capeApi.busy())
     if (full) throw new Error(full)
     const form = baseForm(opts)
     let path = 'tasks/create/file/'
-    if (sub.kind === 'file') form.set('file', sub.file)
+    if (sub.kind === 'file') { form.set('file', sub.file); sampleOptions(form, opts) }
     else if (sub.kind === 'fetch') { path = 'tasks/create/dlnexec/'; form.set('dlnexec', sub.url) }
     else if (sub.kind === 'url') {
       path = 'tasks/create/url/'
@@ -207,7 +261,7 @@ export const capeApi: YamaApi = {
   },
 
   // End and revert: Yama's own service (/yama-api/, owner or admin) stops the guest and reverts it to
-  // the clean snapshot. Until that service is live, fall back to CAPE's own "Stop Dynamic Analysis".
+  // the clean snapshot. It is the only stop path: nginx refuses CAPE's own stop POST.
   async end(id: number) {
     const token = await freshCsrf('/accounts/login/')
     const res = await fetch(`/yama-api/tasks/${id}/end`, { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRFToken': token } })
@@ -217,15 +271,10 @@ export const capeApi: YamaApi = {
       if (body?.error === true) throw new Error(String(body.error_value || 'Yama could not end the run.'))
       return
     }
-    const fallBack = [404, 405, 502, 503]
-    if (!fallBack.includes(res.status)) {
-      const body = await res.json().catch(() => null)
-      throw new Error(String(body?.error_value || `Yama could not end run ${id} (HTTP ${res.status}).`))
-    }
-    const r2 = await postForm(`/submit/status/${id}/`, { action: 'stop' })
-    if (r2.status === 401 || r2.type === 'opaqueredirect') signedOut()
-    if (r2.status === 403) throw new Error('Only the person who started this run, or an admin, can end it.')
-    if (!r2.ok) throw new Error(`CAPE refused to stop run ${id} (HTTP ${r2.status}).`)
+    const body = await res.json().catch(() => null)
+    if (res.status === 409) return // already ending or ended
+    if ([502, 503, 504].includes(res.status)) throw new Error('Yama\'s End service is not answering. Ask the admin to check yama-ctl on Yama.')
+    throw new Error(String(body?.error_value || `Yama could not end run ${id} (HTTP ${res.status}).`))
   },
 
   async endState(id: number) {
@@ -235,6 +284,20 @@ export const capeApi: YamaApi = {
     const b = await res.json().catch(() => null)
     if (!b) return null
     return { state: b.error === true ? 'error' : String(b.state ?? ''), message: b.message ?? b.error_value }
+  },
+
+  async progress(id: number) {
+    const res = await fetch(`/yama-api/tasks/${id}/progress`, { credentials: 'same-origin', cache: 'no-store' })
+    if (res.status === 401) signedOut()
+    if (!res.ok) return null
+    const b = await res.json().catch(() => null)
+    if (!b || !Array.isArray(b.steps)) return null
+    const sec = (v: unknown) => (typeof v === 'number' ? v * 1000 : undefined)
+    return {
+      jobState: b.job_state ?? null,
+      current: typeof b.current === 'string' ? b.current : undefined,
+      steps: b.steps.map((s: any) => ({ key: String(s.key), label: String(s.label ?? s.key), state: s.state === 'done' || s.state === 'active' ? s.state : 'waiting', startedAt: sec(s.started_at), finishedAt: sec(s.finished_at) })),
+    }
   },
 
   rawReportUrl(id: number) {

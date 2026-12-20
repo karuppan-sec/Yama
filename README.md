@@ -1,16 +1,22 @@
 # Yama (beta)
 
-> **⚠️ BETA (v0.1.0-beta).** Built and used on one lab host so far; the installer has not yet been run end to
-> end on a fresh machine. Expect rough edges. **This is a malware sandbox: run it only on a dedicated,
-> isolated machine you are prepared to wipe**, never on a computer holding anything you care about.
+> **⚠️ BETA (v0.2.0-beta).** Installed end to end on one fresh lab host so far (Ubuntu Server 24.04.5,
+> AMD laptop, one Windows 10 guest) with the Windows app. Expect rough edges. **This is a malware sandbox:
+> run it only on a dedicated, isolated machine you are prepared to wipe**, never on a computer holding
+> anything you care about.
 
 One installer for a CAPEv2 malware sandbox: a fresh Ubuntu Server 24.04 machine in, a working
 sandbox with a hardened Windows analysis VM out. The only thing you bring is a Windows ISO.
 
-> Status: both stages are written from the steps proven on the first Yama host (2026-12-10: Windows 10 22H2
-> guest, CAPE test analysis passed). **Neither script has yet been run end to end on a fresh machine.**
+## Install from Windows (recommended)
 
-## Use
+`windows/yama-setup` is a Windows app that installs everything on the Linux server over SSH: you give it
+the server's address, the Ubuntu account and its password, and a Windows 10 ISO. It hardens SSH, asks
+before closing other ports, builds one or two sandboxes, sets up the web UI on your LAN (Tailscale
+optional) and then sits in the tray showing the server's health. See [windows/README.md](windows/README.md).
+The exe is built by GitHub Actions (`.github/workflows/windows-app.yml`) and attached to each release.
+
+## Install by hand on the server
 
 ```bash
 # on the new host, as the Ubuntu install user
@@ -27,7 +33,7 @@ The log is `/var/log/yama-install.log`; the long builds also log to `/srv/yama-d
 
 | Step | Role | Notes |
 |---|---|---|
-| Packages, passwordless sudo, no unattended upgrades | `base` | Upgrades would replace CAPE's patched QEMU; patch by hand. |
+| Packages, sudo, security-only updates | `base` | Unattended security upgrades, but never QEMU, libvirt or SeaBIOS (an Ubuntu build would undo CAPE's anti-VM patches); no automatic reboot. |
 | Lid/idle never sleeps | `nosleep` | For laptop hosts. |
 | Wi-Fi (optional) + RTL8821CE fix | `wifi` | Password lives only in `/etc/netplan` (mode 600). |
 | Key-only SSH, no root, one user | `ssh_hardening` | Refuses to run without a real key, so you can't lock yourself out. |
@@ -37,6 +43,8 @@ The log is `/var/log/yama-install.log`; the long builds also log to `/srv/yama-d
 | Anti-VM patched QEMU/SeaBIOS/libvirt | `cape_kvm` | CAPE's `kvm-qemu.sh`, with CPU strings matched to the host vendor. Reboot after. |
 | Guest network: never direct internet | `guest_network` | Isolated libvirt bridge (no NAT, no DNS), ufw denies routing, CAPE `internet = none`. Per analysis: no network (default) or Tor (local Tor daemon, transparent proxy on virbr0). VPN later. |
 | Optional: Tailscale access | `remote_access` | Off by default. SSH and the CAPE UI (with a login) over your tailnet only; guests are blocked from the tailnet. |
+| Guest hardening (anti-VM) | `guest_harden` | SMBIOS/ACPI tables and identity per guest; see `guest/harden/`. |
+| Web UI, live desktop | `yama_ui`, `guacamole` | nginx, the analyst UI, its API helpers and End-and-revert service (`server/`), Guacamole for the live guest desktop. Served on your LAN (the Windows app sets `lan_ui`) or over Tailscale; otherwise loopback only. |
 | CAPEv2 | `cape` | `cape2.sh base`; storage on the data disk; result server on port 62743 (not the 2042 default); UI on port 8000, closed by the firewall (reach it through an SSH tunnel). |
 
 ## What stage 2 does
@@ -57,9 +65,10 @@ Each step can be run alone (`--step`) or resumed (`--from`). The guest password 
 | Folder | What it is |
 |---|---|
 | `install.sh`, `ansible/`, `config/` | Stage 1: host installer |
-| `guest/` | Stage 2: Windows guest builder |
+| `guest/` | Stage 2: Windows guest builder (`build-guest.sh`, `clone-guest.sh`), guest hardening |
 | `client/` | Web UI (React + TypeScript, Vite): submit samples, watch the live guest desktop, read reports |
-| `yama-ctl/` | Small loopback service that ends an interactive run and reverts the guest |
+| `server/` | Server side of the UI: nginx sites, UI API, End-and-revert service, health probe |
+| `windows/` | Windows setup and tray app (Tauri: Rust + React) |
 | `docs/` | Design notes and lessons learned |
 
 ## Secrets

@@ -25,6 +25,6 @@ export async function endAndWatch(id: number, onUpdate: (text: string) => void):
     if (st && TEXT[st.state]) onUpdate(TEXT[st.state])
     // No progress record (CAPE's own stop): done once CAPE no longer calls it running.
     if (!st && task && task.status !== 'running' && task.status !== 'pending') { onUpdate('Ended'); return }
-    if (Date.now() - t0 > 180_000) throw new Error(`Run ${id} is taking long to stop. Yama keeps trying; check again in a minute.`)
+    if (Date.now() - t0 > 240_000) throw new Error(`Run ${id} is taking long to stop. Yama keeps trying; check again in a minute.`)
   }
 }

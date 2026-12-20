@@ -12,7 +12,7 @@ export function LiveDesktop({ url, running, target, kind = 'file', status }: { u
   const frame = useRef<HTMLIFrameElement>(null)
   // The guest's console can answer before the VM's screen is up (or blip during a restart): retry quietly.
   const [attempt, setAttempt] = useState(0)
-  const [lost, setLost] = useState(false)
+  const [lost, setLost] = useState<false | 'booting' | 'retry'>(false)
   const retry = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(retry.current), [])
   useEffect(() => { setAttempt(0); setLost(false) }, [url, running])
@@ -21,7 +21,10 @@ export function LiveDesktop({ url, running, target, kind = 'file', status }: { u
     let ok = false
     try {
       const doc = frame.current?.contentDocument
-      ok = !!doc && /guacamole/i.test(doc.title) && !/session error/i.test(doc.body?.innerText ?? '')
+      const text = doc?.body?.innerText ?? ''
+      // CAPE's console shows "Hang on… the VM is not running yet" and reloads itself every 5 s: cover it with our own state.
+      if (doc && /not running yet/i.test(text)) { setLost('booting'); return }
+      ok = !!doc && /guacamole/i.test(doc.title) && !/session error/i.test(text)
       if (ok && doc && !doc.getElementById('yama-hide')) {
         // One way to end a run: Yama's own End and revert, not CAPE's button inside the console.
         const st = doc.createElement('style')
@@ -31,7 +34,7 @@ export function LiveDesktop({ url, running, target, kind = 'file', status }: { u
       }
     } catch { ok = false } // a browser error page is not readable
     if (ok) { setLost(false); return }
-    setLost(true)
+    setLost('retry')
     clearTimeout(retry.current)
     if (attempt < 40) retry.current = setTimeout(() => setAttempt((n) => n + 1), Math.min(10_000, 2000 + attempt * 500))
   }
@@ -44,7 +47,7 @@ export function LiveDesktop({ url, running, target, kind = 'file', status }: { u
         {url && running ? (
           <>
             <iframe key={attempt} ref={frame} src={url} title="Live guest desktop" allow="clipboard-read; clipboard-write" onLoad={loaded} />
-            {lost && <div className="off reconnect">CONNECTING TO THE GUEST'S SCREEN…</div>}
+            {lost && <div className="off reconnect"><span className="pulse" /> {lost === 'booting' ? 'THE GUEST IS BOOTING · ITS SCREEN APPEARS IN A MOMENT' : "CONNECTING TO THE GUEST'S SCREEN…"}</div>}
           </>
         ) : (
           <div className="fake-desktop" aria-label={running ? 'Simulated guest desktop' : 'Guest is off'}>

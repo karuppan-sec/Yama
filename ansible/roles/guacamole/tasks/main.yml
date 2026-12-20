@@ -1,0 +1,70 @@
+# Live desktop for interactive runs: CAPE's Guacamole (guacd + its ASGI web app), loopback only.
+# cape2.sh builds guacd from source; Yama then binds it to 127.0.0.1 and turns it on in web.conf.
+- name: Is guacd built?
+  ansible.builtin.stat: { path: /usr/local/sbin/guacd }
+  register: guacd_bin
+
+- name: Build Guacamole with cape2.sh (10-20 min; log in {{ yama_log_dir }}/guacamole.log)
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd "{{ cape_src }}/installer"
+    bash cape2.sh guacamole {{ cape.vm_network }}.1 2>&1 | tee -a "{{ yama_log_dir }}/guacamole.log"
+  args: { executable: /bin/bash }
+  environment: { DEBIAN_FRONTEND: noninteractive }
+  async: 3600
+  poll: 30
+  when: not guacd_bin.stat.exists
+
+- name: guacd unit drop-in folder
+  ansible.builtin.file: { path: /etc/systemd/system/guacd.service.d, state: directory, mode: "0755" }
+
+- name: guacd on loopback only
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/guacd.service.d/override.conf
+    mode: "0644"
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/local/sbin/guacd -f -b 127.0.0.1 -l 4822
+  register: guacd_override
+
+- name: CAPE live desktop on (VNC to the guest through guacd)
+  community.general.ini_file:
+    path: "{{ cape_home }}/conf/web.conf"
+    section: guacamole
+    option: "{{ item.k }}"
+    value: "{{ item.v }}"
+    backup: true
+  loop:
+    - { k: enabled, v: "yes" }
+    - { k: mode, v: vnc }
+    - { k: guest_protocol, v: vnc }
+    - { k: guacd_host, v: localhost }
+    - { k: guacd_port, v: "4822" }
+    - { k: guacd_recording_path, v: "{{ cape_home }}/storage/guacrecordings" }
+  register: guac_conf
+
+- name: Recordings folder
+  ansible.builtin.file: { path: "{{ cape_storage }}/guacrecordings", state: directory, owner: cape, group: cape, mode: "0750" }
+
+- name: guac-web listens on loopback (the unit already sets GRANIAN_HOST=127.0.0.1; make sure no env file overrides it)
+  ansible.builtin.lineinfile:
+    path: "{{ cape_home }}/conf/guac-web.env"
+    regexp: '^GRANIAN_HOST='
+    line: GRANIAN_HOST=127.0.0.1
+    create: true
+    owner: cape
+    group: cape
+    mode: "0644"
+
+- name: guacd and guac-web running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: "{{ 'restarted' if guacd_override.changed or guac_conf.changed else 'started' }}"
+    daemon_reload: true
+  loop: [guacd, guac-web]
+
+- name: CAPE web picks up the live-desktop setting
+  ansible.builtin.systemd: { name: cape-web, state: restarted }
+  when: guac_conf.changed

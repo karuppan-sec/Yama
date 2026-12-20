@@ -44,7 +44,7 @@ export function LoginPage({ notice, onIn }: { notice: string | null; onIn: (me: 
       <header className="topbar">
         <Logo />
         <span className="grow" />
-        <span className="host"><span className={`led ${api.mode}`} />{api.mode === 'mock' ? 'demo mode · any password, "admin" is admin' : 'yama · CAPE'}</span>
+        <span className="host"><span className={`led ${api.mode}`} />{api.mode === 'mock' ? 'demo mode · any password, "admin" is admin' : 'Yama · CAPE'}</span>
       </header>
       <div className="submit-grid login-grid">
         <section className="hero">

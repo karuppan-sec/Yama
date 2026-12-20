@@ -1,9 +1,18 @@
-- name: Has a guest been built already?
-  ansible.builtin.stat: { path: "{{ yama_state }}/guest.done" }
-  register: guest_done_early
+# A guest counts as built once it is registered in kvm.conf (build-guest/clone-guest do that), even if
+# later steps such as hardening are still running: a re-run must never unregister it or stop the scheduler.
+- name: Has a guest been registered already?
+  ansible.builtin.shell: |
+    m=$(crudini --get /opt/CAPEv2/conf/kvm.conf kvm machines 2>/dev/null | tr ',' '\n' | sed 's/ //g' | grep -vxE 'cuckoo1|cape1|' || true)
+    [ -n "$m" ] && echo yes || echo no
+  register: guest_registered
+  changed_when: false
 
 - name: Helpers for later stages
   ansible.builtin.apt: { name: [crudini, xorriso, wimtools, python3-yaml, python3-pil, python3-pip] }
+
+# Windows/browsers may report old zone names (Asia/Calcutta); Ubuntu 24.04 keeps those in tzdata-legacy.
+- name: Old time zone names
+  ansible.builtin.apt: { name: tzdata-legacy }
 
 - name: Host time zone (the guest's clock follows UTC from CAPE; this only affects host logs and the UI)
   community.general.timezone: { name: "{{ host_timezone | default('Etc/UTC') }}" }
@@ -33,6 +42,16 @@
   ansible.builtin.stat: { path: "{{ yama_state }}/cape.done" }
   register: cape_done
 
+# cape2.sh clones the latest CAPE into /opt/CAPEv2 unless the folder already exists, which would skip
+# our pin (and the Yama patch only fits the pinned version). Clone the pinned version first.
+- name: CAPEv2 at the pinned version in {{ cape_home }}
+  ansible.builtin.git:
+    repo: "{{ cape.repo }}"
+    dest: "{{ cape_home }}"
+    version: "{{ cape.version }}"
+    update: false
+  when: not cape_done.stat.exists
+
 - name: Install CAPEv2 (cape2.sh base, 30-60 min; log in {{ yama_log_dir }}/cape2.log)
   ansible.builtin.shell: |
     set -o pipefail
@@ -47,6 +66,9 @@
 - name: Mark CAPE installed
   ansible.builtin.shell: date -Is > "{{ yama_state }}/cape.done"
   when: not cape_done.stat.exists
+
+- name: Folder for Yama helper files
+  ansible.builtin.file: { path: /usr/local/lib/yama, state: directory, mode: "0755" }
 
 - name: Yama patches to CAPE (BSOD in interactive runs, guest clock)
   ansible.builtin.copy: { src: yama-cape.patch, dest: /usr/local/lib/yama/yama-cape.patch, mode: "0644" }
@@ -92,6 +114,21 @@
     - { k: port, v: "{{ cape.resultserver_port | default(62743) | string }}" }
   notify: Restart CAPE
 
+- name: CAPE settings Yama relies on (capture on the guest bridge, reports in MongoDB, UI polling limits)
+  community.general.ini_file:
+    path: "{{ cape_home }}/conf/{{ item.f }}"
+    section: "{{ item.s }}"
+    option: "{{ item.k }}"
+    value: "{{ item.v }}"
+    backup: true
+  loop:
+    - { f: auxiliary.conf, s: sniffer, k: interface, v: virbr0 }
+    - { f: reporting.conf, s: mongodb, k: enabled, v: "yes" }
+    - { f: api.conf, s: api, k: default_user_ratelimit, v: 120/m }
+    - { f: api.conf, s: taskview, k: rps, v: 2/s }
+    - { f: api.conf, s: taskview, k: rpm, v: 60/m }
+  notify: Restart CAPE
+
 # CAPE ships sample machines (cuckoo1, cape1) in kvm.conf. With them listed, cape.service crash-loops
 # on the first host. Start with an empty list; guest/build-guest.sh adds each guest it builds.
 - name: No sample machines in kvm.conf until a guest is built
@@ -102,7 +139,7 @@
     value: ""
     allow_no_value: false
     backup: true
-  when: not guest_done_early.stat.exists
+  when: guest_registered.stdout != 'yes'
 
 - name: CAPE services up (the scheduler waits for a guest, so it stays off here)
   ansible.builtin.systemd: { name: "{{ item }}", state: started, enabled: true }
@@ -111,4 +148,103 @@
 
 - name: Scheduler stays off until stage 2 registers a guest (it powers off any VM it lists at start-up)
   ansible.builtin.systemd: { name: cape, state: stopped, enabled: false }
-  when: not guest_done_early.stat.exists
+  when: guest_registered.stdout != 'yes'
+
+# --- packet capture without root (2026-12-14 review) ---------------------------------------
+# cape2.sh lets the cape user run tcpdump through sudo; instead tcpdump gets just the two capabilities it
+# needs and only the pcap group may run it. A dpkg hook re-applies this after tcpdump updates.
+- name: pcap group with cape in it
+  ansible.builtin.group: { name: pcap, system: true }
+
+- name: cape may capture
+  ansible.builtin.user: { name: cape, groups: pcap, append: true }
+
+- name: tcpdump owned root:pcap, mode 750 (kept across package updates)
+  ansible.builtin.shell: |
+    dpkg-statoverride --list /usr/bin/tcpdump >/dev/null || { dpkg-statoverride --update --add root pcap 750 /usr/bin/tcpdump; echo CHANGED; }
+  register: tcpd_override
+  changed_when: "'CHANGED' in tcpd_override.stdout"
+
+- name: tcpdump capabilities
+  community.general.capabilities: { path: /usr/bin/tcpdump, capability: "{{ item }}", state: present }
+  loop: [cap_net_raw+eip, cap_net_admin+eip]
+
+- name: Re-apply the capabilities after any dpkg run
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/99yama-tcpdump-caps
+    mode: "0644"
+    content: |
+      DPkg::Post-Invoke { "if [ -x /usr/bin/tcpdump ]; then setcap cap_net_raw,cap_net_admin=eip /usr/bin/tcpdump || true; fi"; };
+
+- name: No tcpdump through sudo for cape
+  ansible.builtin.lineinfile:
+    path: /etc/sudoers.d/cape
+    regexp: 'tcpdump'
+    state: absent
+    validate: visudo -cf %s
+  failed_when: false
+
+# --- CAPE web settings the Yama UI needs (independent of Tailscale) --------------------------
+- name: CAPE web settings (login on, 1 GB samples, behind the Yama proxy, no mail)
+  community.general.ini_file:
+    path: "{{ cape_home }}/conf/web.conf"
+    section: "{{ item.s }}"
+    option: "{{ item.k }}"
+    value: "{{ item.v }}"
+    backup: true
+  loop:
+    - { s: web_auth, k: enabled, v: "yes" }
+    - { s: registration, k: email_confirmation, v: "no" }
+    - { s: general, k: behind_proxy, v: "yes" }
+    - { s: general, k: max_sample_size, v: "1000000000" }
+  register: cape_webconf
+
+- name: Django settings for a login behind HTTPS (no mail server)
+  ansible.builtin.blockinfile:
+    path: "{{ cape_home }}/web/web/local_settings.py"
+    marker: "# {mark} Yama web login"
+    create: true
+    owner: cape
+    group: cape
+    block: |
+      DEBUG = False
+      # No mail server: never set EMAIL_BACKEND alongside MAILERS (Django 6.1 refuses to start).
+      MAILERS = {"default": {"BACKEND": "django.core.mail.backends.dummy.EmailBackend"}}
+      ACCOUNT_EMAIL_VERIFICATION = "none"
+      SOCIALACCOUNT_EMAIL_VERIFICATION = "none"
+      SESSION_COOKIE_SECURE = True
+      CSRF_COOKIE_SECURE = True
+  register: cape_django
+
+- name: CAPE web listens on localhost only
+  ansible.builtin.lineinfile:
+    path: "{{ cape_home }}/conf/cape-web.env"
+    regexp: '^GRANIAN_HOST='
+    line: GRANIAN_HOST=127.0.0.1
+    create: true
+    owner: cape
+    group: cape
+    mode: "0644"
+  register: cape_webenv
+
+- name: CAPE login database
+  ansible.builtin.shell: cd {{ cape_home }}/web && sudo -u cape -H /usr/local/bin/uv run --no-sync python manage.py migrate --noinput
+  when: cape_django.changed
+
+- name: First CAPE admin (password kept root-only in /root/cape-web-admin-password)
+  ansible.builtin.shell: |
+    set -e
+    pw=/root/cape-web-admin-password
+    [ -s "$pw" ] && exit 0
+    (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20 > "$pw")
+    cd {{ cape_home }}/web
+    sudo -u cape -H env DJANGO_SUPERUSER_PASSWORD="$(cat "$pw")" /usr/local/bin/uv run --no-sync python manage.py createsuperuser \
+      --noinput --username admin --email admin@yama.local
+    echo CREATED
+  register: cape_admin
+  changed_when: "'CREATED' in cape_admin.stdout"
+  no_log: true
+
+- name: Restart CAPE web
+  ansible.builtin.systemd: { name: cape-web, state: restarted }
+  when: cape_webconf.changed or cape_django.changed or cape_webenv.changed

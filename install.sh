@@ -26,14 +26,14 @@ done
 
 die() { echo "yama-install: $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run with sudo"
+mkdir -p "$STATE"
+exec > >(tee -a "$LOG") 2>&1
 [ -f "$CONF" ] || die "no $CONF; copy config/yama.example.yml to config/yama.yml and edit it"
 . /etc/os-release
 [ "$ID" = ubuntu ] && [ "$VERSION_ID" = "24.04" ] || die "CAPEv2 needs Ubuntu 24.04 (this is $PRETTY_NAME)"
 grep -Eqw 'vmx|svm' /proc/cpuinfo || die "CPU virtualization (VT-x/AMD-V) is off or missing; enable it in the BIOS"
 [ "$(uname -m)" = x86_64 ] || die "x86_64 only"
 
-mkdir -p "$STATE"
-exec > >(tee -a "$LOG") 2>&1
 echo "=== $(date -Is) yama-install start ($HERE) ==="
 
 # Ubuntu's "ansible" package bundles the community.general and ansible.posix collections we use.

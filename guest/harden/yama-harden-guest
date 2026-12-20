@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# yama-harden-guest: disguise a CAPE Windows guest as real hardware and rebuild its clean snapshot.
+#
+#   yama-harden-guest GUEST            harden GUEST (a machine name in CAPE's kvm.conf) and switch CAPE to
+#                                      a new snapshot "clean-YYYYMMDD-HHMM"; the old snapshot is kept
+#   yama-harden-guest --rollback GUEST put back the domain XML and snapshot from before the last run
+#
+# Options (environment): YAMA_DISK_GB (default 120), YAMA_WARM_MIN (default 20, guest idles this long
+# before the snapshot so uptime looks real), YAMA_LOCK_WAIT_MIN (default 60, wait for a running analysis).
+#
+# Steps: take the guest out of CAPE's rotation (CAPE's own machine lock), boot the current snapshot and
+# shut Windows down cleanly, add the fake hardware (ACPI OEM IDs, SMBIOS cache/port/slot/sensor/fan/memory
+# tables, ACPI thermal zone), grow the disk, cold boot, extend C:, idle, snapshot, point CAPE at the new
+# snapshot, put the guest back. The other guests keep running analyses the whole time.
+# Progress for the web UI: /var/lib/yama-harden/GUEST/status.json, log /var/lib/yama-harden/GUEST/last.log.
+set -euo pipefail
+
+LIB=${YAMA_HARDEN_LIB:-/usr/local/lib/yama-harden}
+CAPE=${CAPE_ROOT:-/opt/CAPEv2}
+HWROOT=/var/lib/libvirt/yama-hw
+STATE_ROOT=/var/lib/yama-harden
+DISK_GB=${YAMA_DISK_GB:-120}
+WARM_MIN=${YAMA_WARM_MIN:-20}
+LOCK_WAIT_MIN=${YAMA_LOCK_WAIT_MIN:-60}
+V=(virsh -c qemu:///system)
+UV=${YAMA_UV:-/usr/local/bin/uv}
+
+die() { log "ERROR: $*"; status error "$*"; exit 1; }
+log() { echo "$(date '+%F %T') $*" | tee -a "$LOG" >&2; }
+capedb() { (cd "$CAPE/web" && sudo -u cape -H "$UV" run --no-sync python "$LIB/capedb.py" "$@"); }
+status() {  # status STATE MESSAGE  (STEP and STEPN are globals)
+  python3 - "$STATUS" "$GUEST" "$1" "$2" "${STEP:-}" "${STEPN:-0}" "${NEWSNAP:-}" "$STARTED" <<'PY'
+import json, sys, time
+path, guest, state, msg, step, n, snap, started = sys.argv[1:9]
+d = {"guest": guest, "state": state, "message": msg, "step": step, "step_no": int(n), "steps": 9,
+     "snapshot": snap or None, "started": int(started), "updated": int(time.time())}
+tmp = path + ".tmp"
+open(tmp, "w").write(json.dumps(d))
+import os; os.chmod(tmp, 0o644); os.replace(tmp, path)
+PY
+}
+step() { STEPN=$1; STEP=$2; log "== $STEPN/9 $STEP"; status running "$STEP"; }
+
+ROLLBACK=0
+if [ "${1:-}" = "--rollback" ]; then ROLLBACK=1; shift; fi
+GUEST=${1:-}
+[[ "$GUEST" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || { echo "usage: $0 [--rollback] GUEST" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+
+STATE="$STATE_ROOT/$GUEST"; mkdir -p "$STATE"; chmod 755 "$STATE_ROOT" "$STATE"
+STATUS="$STATE/status.json"; LOG="$STATE/last.log"; STARTED=$(date +%s); NEWSNAP=""
+exec 9>"$STATE/.lock"; flock -n 9 || { echo "another run for $GUEST is in progress" >&2; exit 4; }
+: > "$LOG"; chmod 644 "$LOG"
+
+INFO=$(capedb info "$GUEST") || die "$GUEST is not a machine in CAPE"
+field() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]] or "")' "$INFO" "$1"; }
+LABEL=$(field label); IP=$(field ip); OLDSNAP=$(field snapshot)
+[ -n "$LABEL" ] && [ -n "$IP" ] || die "CAPE has no label/IP for $GUEST"
+A="http://$IP:8000"
+LOCKED=0
+cleanup() {
+  if [ "$LOCKED" = 1 ]; then
+    "${V[@]}" destroy "$LABEL" >/dev/null 2>&1 || true
+    capedb unlock "$GUEST" || true
+    log "guest handed back to CAPE"
+  fi
+}
+trap cleanup EXIT
+
+agent_up() { local r; r=$(curl -s -m 5 "$A/" 2>/dev/null) || return 1; [[ "$r" == *version* ]]; }  # no pipe: grep -q + pipefail misfires
+wait_agent() {  # wait_agent SECONDS
+  local t=0; until agent_up; do sleep 5; t=$((t+5)); [ $t -ge "$1" ] && return 1; done
+  return 0  # the loop's own status is that of the last [ ] test, i.e. 1
+}
+agent_exec() { curl -s -m "${2:-120}" -X POST --form-string "command=$1" "$A/execute"; }
+wait_off() {
+  local t=0 st; while st=$("${V[@]}" domstate "$LABEL" 2>/dev/null || true); [ "${st%%$'\n'*}" != "shut off" ]; do
+    sleep 5; t=$((t+5)); [ $t -ge "$1" ] && return 1; done
+  return 0
+}
+take_lock() {
+  local deadline=$(( $(date +%s) + LOCK_WAIT_MIN*60 ))
+  until capedb lock "$GUEST"; do
+    [ "$(date +%s)" -lt $deadline ] || die "CAPE kept $GUEST busy for $LOCK_WAIT_MIN min; try again later"
+    status running "Waiting for the analysis on $GUEST to finish"; sleep 20
+  done
+  LOCKED=1
+  wait_off 600 || die "$LABEL is still running although CAPE released it"
+}
+
+# --------------------------------------------------------------------------------------- rollback
+if [ "$ROLLBACK" = 1 ]; then
+  STEPN=1; STEP="Rolling back"; status running "$STEP"
+  [ -s "$STATE/prev.xml" ] && [ -s "$STATE/prev.snapshot" ] || die "nothing to roll back to"
+  PREV=$(cat "$STATE/prev.snapshot")
+  take_lock
+  "${V[@]}" define "$STATE/prev.xml" >/dev/null
+  crudini --set "$CAPE/conf/kvm.conf" "$GUEST" snapshot "$PREV"; chown cape:cape "$CAPE/conf/kvm.conf"
+  capedb set-snapshot "$GUEST" "$PREV"
+  NEWSNAP=$PREV; log "rolled back to snapshot $PREV"; status done "Rolled back to snapshot $PREV"
+  exit 0
+fi
+
+# ------------------------------------------------------------------------------------------ harden
+step 1 "Checking tools and the guest"
+# qemu-img comes from Yama's patched QEMU build; never pull apt's qemu-utils (it clashes with it).
+for t in iasl crudini curl; do command -v "$t" >/dev/null || \
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq acpica-tools crudini curl >/dev/null; done
+command -v qemu-img >/dev/null || die "qemu-img missing: the patched QEMU build (kvm-qemu.sh) did not finish"
+command -v iasl >/dev/null || die "iasl (acpica-tools) missing"
+"${V[@]}" dominfo "$LABEL" >/dev/null || die "libvirt has no domain $LABEL"
+NOOEM=""
+qemu-system-x86_64 -machine q35,help 2>/dev/null | grep -q x-oem-id || { NOOEM=--no-oem; log "QEMU has no x-oem-id; skipping ACPI OEM IDs"; }
+MEM_MIB=$(( $("${V[@]}" dominfo "$LABEL" | awk '/Max memory/ {print $3}') / 1024 ))
+DISK=$("${V[@]}" domblklist "$LABEL" --details | awk '$2=="disk" {print $4; exit}')
+[ -f "$DISK" ] || die "can't find $LABEL's disk"
+
+step 2 "Taking $GUEST out of rotation"
+take_lock
+TS=$(date +%Y%m%d-%H%M); NEWSNAP="clean-$TS"
+BK="$STATE/backup-$TS"; mkdir -p "$BK"
+"${V[@]}" dumpxml --inactive "$LABEL" > "$BK/domain.xml"
+"${V[@]}" snapshot-list "$LABEL" > "$BK/snapshots.txt"
+cp -a "$CAPE/conf/kvm.conf" "$BK/kvm.conf"
+cp "$BK/domain.xml" "$STATE/prev.xml"; echo "$OLDSNAP" > "$STATE/prev.snapshot"
+
+step 3 "Shutting Windows down from its clean snapshot"
+"${V[@]}" snapshot-revert "$LABEL" "$OLDSNAP" --running >/dev/null
+wait_agent 300 || die "agent did not answer after reverting to $OLDSNAP"
+agent_exec "shutdown /s /t 3 /f" 30 >/dev/null || true
+wait_off 300 || { log "Windows did not power off in 5 min; forcing it"; "${V[@]}" destroy "$LABEL" >/dev/null; }
+
+step 4 "Adding real-looking hardware tables"
+HW="$HWROOT/$GUEST"; mkdir -p "$HW"
+python3 "$LIB/smbios_tables.py" "$HW/smbios.bin" "$MEM_MIB"
+iasl -p "$HW/ssdt-yama" "$LIB/ssdt-yama.asl" >>"$LOG" 2>&1 || die "ACPI table failed to compile"
+chmod 755 "$HWROOT" "$HW"; chmod 644 "$HW"/smbios.bin "$HW"/ssdt-yama.aml
+AA=/etc/apparmor.d/abstractions/libvirt-qemu
+if grep -q 'libvirt-qemu.d' "$AA" 2>/dev/null; then AAF=/etc/apparmor.d/abstractions/libvirt-qemu.d/yama-hw
+else AAF=/etc/apparmor.d/local/abstractions/libvirt-qemu; fi
+mkdir -p "$(dirname "$AAF")"
+grep -qs "$HWROOT/" "$AAF" || echo "  $HWROOT/** r," >> "$AAF"
+python3 "$LIB/edit_domain.py" "$BK/domain.xml" "$STATE/new.xml" "$HW" $NOOEM
+"${V[@]}" define "$STATE/new.xml" >/dev/null
+# Install media left in the definition would end up in the snapshot (and the prep CD holds the guest password).
+for cd in $("${V[@]}" domblklist "$LABEL" --details | awk '$2=="cdrom" && $4!="-" {print $3}'); do
+  "${V[@]}" change-media "$LABEL" "$cd" --eject --config >/dev/null && log "ejected CD $cd"
+done
+
+step 5 "Growing the disk to $DISK_GB GB"
+CUR=$(qemu-img info --output=json -U "$DISK" | python3 -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])')
+if [ "$CUR" -lt $(( DISK_GB * 1024 * 1024 * 1024 )) ]; then
+  qemu-img resize "$DISK" "${DISK_GB}G" >>"$LOG" 2>&1 || die "qemu-img resize failed (see log)"
+else log "disk already $((CUR/1024/1024/1024)) GiB"; fi
+
+step 6 "Cold-booting with the new hardware"
+"${V[@]}" start "$LABEL" >/dev/null || die "$LABEL would not start with the new hardware (see /var/log/libvirt/qemu/$LABEL.log)"
+wait_agent 900 || die "agent did not come up after the cold boot"
+sleep 60   # let logon tasks settle
+agent_exec 'powershell -NoProfile -Command "$m=(Get-PartitionSupportedSize -DriveLetter C).SizeMax; if ((Get-Partition -DriveLetter C).Size -lt $m - 1MB) { Resize-Partition -DriveLetter C -Size $m }; (Get-Partition -DriveLetter C).Size"' 300 >>"$LOG" || log "WARNING: extending C: failed"
+
+step 7 "Letting the guest idle $WARM_MIN min so uptime looks real"
+end=$(( $(date +%s) + WARM_MIN*60 ))
+while [ "$(date +%s)" -lt $end ]; do
+  sleep 30
+  [ "$("${V[@]}" domstate "$LABEL")" = running ] || die "$LABEL stopped while idling (was cape.service restarted?)"
+done
+agent_up || die "agent stopped answering before the snapshot"
+if "${V[@]}" domblklist "$LABEL" | grep -qiE '\.iso'; then die "a CD image is attached; refusing to snapshot it"; fi
+
+step 8 "Taking snapshot $NEWSNAP"
+"${V[@]}" snapshot-create-as "$LABEL" "$NEWSNAP" "Yama hardened clean state ($TS)" --atomic >/dev/null
+"${V[@]}" destroy "$LABEL" >/dev/null
+
+step 9 "Pointing CAPE at $NEWSNAP"
+crudini --set "$CAPE/conf/kvm.conf" "$GUEST" snapshot "$NEWSNAP"; chown cape:cape "$CAPE/conf/kvm.conf"
+capedb set-snapshot "$GUEST" "$NEWSNAP"
+log "done: $GUEST now reverts to $NEWSNAP (previous: $OLDSNAP, kept)"
+status done "Hardened. $GUEST now starts from $NEWSNAP; $OLDSNAP is kept as a spare."

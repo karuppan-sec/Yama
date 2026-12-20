@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
-import { api, type Report, type Task } from '../api'
+import { api, type EndState, type Progress, type Report, type Task } from '../api'
 import { Steps, TopBar, useNow } from '../components/Chrome'
 import { LiveDesktop } from '../components/LiveDesktop'
 import { SandboxScene, type ScenePhase } from '../components/SandboxScene'
 import { SeverityStairs } from '../components/SeverityStairs'
 import { exportHtml, exportJson } from '../export'
 import { endAndWatch } from '../ending'
+import { Judging } from '../components/Judging'
 
 const SECTIONS = ['Overview', 'Live desktop', 'Behaviour', 'Network', 'Dropped files', 'Memory dumps', 'Static']
 
@@ -23,6 +24,8 @@ export function AnalysisPage({ id }: { id: number }) {
   const [poke, setPoke] = useState(0)
   const now = useNow(1000)
   const [queue, setQueue] = useState<string | null>(null)
+  const [endInfo, setEndInfo] = useState<EndState | null>(null)
+  const [steps, setSteps] = useState<Progress | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -34,7 +37,7 @@ export function AnalysisPage({ id }: { id: number }) {
         setTask(t)
         // CAPE only produces signatures after processing; demo mode streams them live.
         if (api.mode === 'mock' || t.status === 'reported') setReport(await api.getReport(id))
-        if (t.status !== 'reported' && t.status !== 'failed') timer = setTimeout(tick, api.mode === 'cape' ? 6000 : 2000)
+        if (t.status !== 'reported' && t.status !== 'failed') timer = setTimeout(tick, api.mode === 'cape' ? (t.status === 'processing' ? 3000 : 6000) : 2000)
       } catch (e) {
         if (alive) { setError(e instanceof Error ? e.message : String(e)); timer = setTimeout(tick, 5000) }
       }
@@ -42,6 +45,22 @@ export function AnalysisPage({ id }: { id: number }) {
     tick()
     return () => { alive = false; clearTimeout(timer) }
   }, [id, poke])
+
+  // After the guest stops: follow the revert and the report steps every 3 s until judged.
+  const judging = task?.status === 'processing'
+  useEffect(() => {
+    if (!judging) return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout>
+    async function follow() {
+      const [e, p] = await Promise.all([api.endState(id).catch(() => null), api.progress(id).catch(() => null)])
+      if (!alive) return
+      setEndInfo(e); setSteps(p)
+      timer = setTimeout(follow, 3000)
+    }
+    follow()
+    return () => { alive = false; clearTimeout(timer) }
+  }, [judging, id])
 
   // While queued, say what it is waiting behind.
   useEffect(() => {
@@ -63,6 +82,11 @@ export function AnalysisPage({ id }: { id: number }) {
   const guestElapsed = api.mode === 'mock' && !interactive ? (elapsed / 45) * timeout : elapsed
   const left = timeout - guestElapsed
   const final = task?.status === 'reported'
+
+  function fullScreen() {
+    const el = document.querySelector<HTMLElement>('.desktop')
+    el?.requestFullscreen?.().then(() => document.querySelector<HTMLIFrameElement>('.desktop iframe')?.focus()).catch(() => undefined)
+  }
 
   async function endRun() {
     if (!api.end || !task) return
@@ -112,9 +136,14 @@ export function AnalysisPage({ id }: { id: number }) {
             </div>
             <span className={`status-pill ${running ? 'is-live' : ''}`}><i />{statusText}</span>
           </div>
-          <LiveDesktop url={api.liveDesktopUrl(id)} running={!!running} target={task?.target ?? ''} kind={task?.kind} status={task?.status} />
+          {task && judging ? (
+            <div className="desktop-frame"><span className="tick tl" /><span className="tick br" /><div className="desktop"><Judging task={task} end={endInfo} progress={steps} now={now} /></div></div>
+          ) : (
+            <LiveDesktop url={api.liveDesktopUrl(id)} running={!!running} target={task?.target ?? ''} kind={task?.kind} status={task?.status} />
+          )}
           <div className="controls">
             <button className="btn light" disabled={!running || !api.liveDesktopUrl(id)} title={api.liveDesktopUrl(id) ? 'Click inside the desktop to control it' : 'Needs a real guest'} onClick={() => document.querySelector<HTMLIFrameElement>('.desktop iframe')?.focus()}>Take control</button>
+            <button className="btn ghost" disabled={!running} title="Show the guest's screen on the whole monitor (Esc to leave)" onClick={fullScreen}>Full screen</button>
             <button className="btn ghost" disabled title="Needs the Yama backend">Screenshot</button>
             {!interactive && <button className="btn ghost" disabled title="Needs the Yama backend">+2 min</button>}
             <span className="grow" />
@@ -127,7 +156,7 @@ export function AnalysisPage({ id }: { id: number }) {
             {sigs.slice(-3).reverse().map((s, i) => (
               <li key={s.name} className={i === 0 ? 'new' : ''}><span className={s.severity >= 8 ? 'hot' : ''}>{s.seenAt !== undefined ? `+${fmt(s.seenAt)}` : 'sig'}</span> {s.description}</li>
             ))}
-            {sigs.length === 0 && <li className="muted">{running ? 'Watching the guest…' : task?.status === 'pending' ? `Queued: CAPE starts this run when a sandbox is free${queue ? ` (${queue})` : ''}.` : 'No behaviour yet.'}</li>}
+            {sigs.length === 0 && <li className="muted">{running ? 'Watching the guest…' : task?.status === 'pending' ? `Queued: CAPE starts this run when a sandbox is free${queue ? ` (${queue})` : ''}.` : judging ? 'Behaviour appears here once the report is ready.' : 'No behaviour yet.'}</li>}
           </ol>
         </main>
 

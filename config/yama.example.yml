@@ -7,11 +7,15 @@ yama_user: yama
 # SSH public keys allowed to log in as yama_user. Password login is turned off,
 # so at least one key is REQUIRED or the installer stops before locking you out.
 ssh_authorized_keys:
-  - "ssh-ed25519 AAAA...replace-me... yama"
+  - "ssh-ed25519 AAAA...replace-me... you@your-pc"
 
 # Networks allowed to reach SSH (ufw). Everything else inbound is denied.
 ssh_allowed_cidrs:
-  - 192.168.1.0/24          # your home/lab LAN
+  - 192.168.1.0/24
+
+# Host firewall: true closes every inbound port except SSH from ssh_allowed_cidrs (and the tailnet ports
+# when Tailscale is on). false leaves other inbound ports as they are. Sandbox containment applies either way.
+host_firewall: true
 
 # Passwordless sudo for yama_user (convenient for remote admin; set false to keep password sudo).
 sudo_nopasswd: true
@@ -23,7 +27,7 @@ wifi:
   realtek_rtw88_fix: auto   # auto | true | false: RTL8821CE power-save fix
 
 # Host time zone (logs, web UI). Guests keep their own time zone, set under guest: below.
-host_timezone: Etc/UTC
+host_timezone: UTC
 
 # Laptop host: ignore lid close and idle sleep.
 no_sleep: true
@@ -36,7 +40,7 @@ screen_watch: true
 data_disk:
   label: yama-data
   mount: /srv/yama-data
-  # To FORMAT a blank disk, set device to a stable path (e.g. /dev/disk/by-id/ata-TOSHIBA_...)
+  # To FORMAT a blank disk, set device to a stable path (e.g. /dev/disk/by-id/ata-EXAMPLE_MODEL_SERIAL)
   # AND wipe: true. With wipe: false the installer only mounts an existing yama-data filesystem,
   # and without one it keeps everything on the root disk.
   device: ""
@@ -62,7 +66,7 @@ cape:
 
 # Optional: reach Yama from your phone or laptop over Tailscale (never from the open internet).
 remote_access:
-  tailscale: false
+  tailscale: false       # true also publishes the analyst UI (https://<name>:8443) and CAPE for admins (:443)
   hostname: yama
   authkey: ""            # tskey-auth-... for an unattended join; empty = the installer prints a login link
   serve_cape_ui: true    # CAPE UI at https://yama.<your-tailnet>.ts.net (enable Serve/HTTPS once in the admin console)

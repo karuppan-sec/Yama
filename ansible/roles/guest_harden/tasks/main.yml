@@ -1,0 +1,42 @@
+# Guest hardening script, its systemd jobs and the polkit rule that lets yama-ctl (user cape) start them.
+# Run it per guest after build-guest.sh (which calls it as its last step when installed), or from the UI.
+- name: Tools the script needs
+  # No qemu-utils: qemu-img comes from the patched QEMU build, and the apt package clashes with it.
+  ansible.builtin.apt: { name: [acpica-tools, crudini, curl] }
+
+- name: Script folder
+  ansible.builtin.file: { path: /usr/local/lib/yama-harden, state: directory, mode: "0755" }
+
+- name: Helpers
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../guest/harden/lib/{{ item }}"
+    dest: /usr/local/lib/yama-harden/{{ item }}
+    mode: "0644"
+  loop: [capedb.py, edit_domain.py, smbios_tables.py, ssdt-yama.asl]
+
+- name: Script
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../guest/harden/yama-harden-guest"
+    dest: /usr/local/sbin/yama-harden-guest
+    mode: "0755"
+
+- name: systemd jobs
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../guest/harden/systemd/{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: "0644"
+  loop: [yama-harden@.service, yama-harden-rollback@.service]
+  register: units
+
+- name: polkit rules folder
+  ansible.builtin.file: { path: /etc/polkit-1/rules.d, state: directory }   # keep Ubuntu's own mode (0750)
+
+- name: Only these two jobs may be started by yama-ctl
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../guest/harden/polkit/50-yama-harden.rules"
+    dest: /etc/polkit-1/rules.d/50-yama-harden.rules
+    mode: "0644"
+
+- name: Reload systemd
+  ansible.builtin.systemd: { daemon_reload: true }
+  when: units.changed

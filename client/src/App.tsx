@@ -5,6 +5,8 @@ import { AnalysisPage } from './pages/Analysis'
 import { LoginPage } from './pages/Login'
 import { RunsPage } from './pages/Runs'
 import { SubmitPage } from './pages/Submit'
+import { UsersPage } from './pages/Users'
+import { GuestsPage } from './pages/Guests'
 
 function useHash() {
   const [hash, setHash] = useState(location.hash)
@@ -60,6 +62,10 @@ export function App() {
     try { last = Number(sessionStorage.getItem('yama:last') || 187) } catch { /* storage may be unavailable */ }
     const id = m[1] === 'last' ? last : Number(m[1])
     page = <AnalysisPage key={id} id={id} />
+  } else if (hash.startsWith('#/users') && me.admin) {
+    page = <UsersPage />
+  } else if (hash.startsWith('#/guests') && me.admin) {
+    page = <GuestsPage />
   } else if (hash.startsWith('#/runs')) {
     page = <RunsPage />
   } else {

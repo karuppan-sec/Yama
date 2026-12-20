@@ -1,0 +1,8 @@
+[Unit]
+Description=Yama: roll guest %i back to its snapshot from before the last hardening
+After=libvirtd.service virtqemud.service cape.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/yama-harden-guest --rollback %i
+TimeoutStartSec=infinity

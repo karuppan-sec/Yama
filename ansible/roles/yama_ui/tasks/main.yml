@@ -1,0 +1,220 @@
+# The Yama analyst UI and its helpers, all on 127.0.0.1 (published only through tailscale serve):
+#   nginx yama-ui          127.0.0.1:8090  the React client + allow-listed CAPE API + live desktop
+#   nginx yama-cape-admin  127.0.0.1:8092  CAPE's own UI, admins only
+#   yama-ui-api            127.0.0.1:8010  who am I, runs, ownership checks, users and quotas
+#   yama-ctl               127.0.0.1:8091  End and revert, Guests page
+- name: nginx
+  ansible.builtin.apt: { name: nginx }
+
+- name: No default nginx site (it would listen on every interface)
+  ansible.builtin.file: { path: /etc/nginx/sites-enabled/default, state: absent }
+  notify: Reload nginx
+
+- name: Public name the UI is served under (the tailnet name when Tailscale is on)
+  ansible.builtin.shell: |
+    tailscale status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["Self"]["DNSName"].rstrip(".") if d.get("BackendState")=="Running" else "")' || true
+  register: ui_ts
+  changed_when: false
+
+- name: Remember it (tailnet name, else the LAN address when LAN access is on, else localhost)
+  ansible.builtin.set_fact:
+    yama_ui_tailnet: "{{ ui_ts.stdout | trim | length > 0 }}"
+    yama_ui_lan: "{{ ui_ts.stdout | trim | length == 0 and (lan_ui.enabled | default(false) | bool) and (lan_ui.host | default('') | length > 0) }}"
+    yama_ui_host: >-
+      {{ ui_ts.stdout | trim if ui_ts.stdout | trim | length > 0
+         else (lan_ui.host if (lan_ui.enabled | default(false) | bool) and (lan_ui.host | default('') | length > 0)
+         else 'localhost') }}
+
+- name: nginx sites
+  ansible.builtin.copy:
+    src: "{{ yama_src }}/server/{{ item }}.conf"
+    dest: "/etc/nginx/sites-available/{{ item }}"
+    mode: "0644"
+  loop: [yama-ui, yama-cape-admin]
+  notify: Reload nginx
+
+- name: Point the sites at this host's name
+  ansible.builtin.replace:
+    path: "/etc/nginx/sites-available/{{ item }}"
+    regexp: 'yama\.your-tailnet\.ts\.net'
+    replace: "{{ yama_ui_host }}"
+  loop: [yama-ui, yama-cape-admin]
+  notify: Reload nginx
+
+- name: Enable the sites
+  ansible.builtin.file: { src: "/etc/nginx/sites-available/{{ item }}", dest: "/etc/nginx/sites-enabled/{{ item }}", state: link }
+  loop: [yama-ui, yama-cape-admin]
+  notify: Reload nginx
+
+- name: CAPE accepts logins from the UI's origins
+  community.general.ini_file:
+    path: "{{ cape_home }}/conf/web.conf"
+    section: security
+    option: csrf_trusted_origins
+    value: "{{ yama_ui_host ~ ',' ~ yama_ui_host ~ ':8443,' ~ yama_ui_host ~ ':8444' }}"
+    backup: true
+  register: ui_csrf
+
+- name: Helper code folders
+  ansible.builtin.file: { path: "{{ item }}", state: directory, mode: "0755" }
+  loop: [/usr/local/lib/yama-ui, /usr/local/lib/yama-ctl]
+
+- name: Helper code
+  ansible.builtin.copy: { src: "{{ yama_src }}/server/{{ item.f }}", dest: "{{ item.d }}/{{ item.f }}", mode: "0644" }
+  loop:
+    - { f: yama_ui_api.py, d: /usr/local/lib/yama-ui }
+    - { f: yamactl.py, d: /usr/local/lib/yama-ctl }
+    - { f: yama_guests.py, d: /usr/local/lib/yama-ctl }
+  register: ui_code
+
+- name: Helper services
+  ansible.builtin.copy: { src: "{{ yama_src }}/server/{{ item }}.service", dest: "/etc/systemd/system/{{ item }}.service", mode: "0644" }
+  loop: [yama-ui-api, yama-ctl]
+  register: ui_units
+
+- name: UI data (roles and quotas), readable only by cape
+  ansible.builtin.file: { path: /srv/yama-ui/data, state: directory, owner: cape, group: cape, mode: "0750" }
+
+- name: UI release folder
+  ansible.builtin.file: { path: /srv/yama-ui/releases, state: directory, mode: "0755" }
+
+- name: Is the web client in the installer?
+  ansible.builtin.stat: { path: "{{ yama_src }}/client/dist/index.html", checksum_algorithm: sha256 }
+  register: ui_dist
+
+- name: Install this client build as a release and make it current
+  ansible.builtin.shell: |
+    set -e
+    rel=/srv/yama-ui/releases/{{ ui_dist.stat.checksum[:12] }}
+    if [ ! -d "$rel" ]; then mkdir -p "$rel.tmp"; cp -a "{{ yama_src }}/client/dist/." "$rel.tmp/"; mv "$rel.tmp" "$rel"; fi
+    [ "$(readlink -f /srv/yama-ui/current)" = "$rel" ] && exit 0
+    ln -sfn "$rel" /srv/yama-ui/current.new && mv -T /srv/yama-ui/current.new /srv/yama-ui/current
+    echo SWITCHED
+  register: ui_rel
+  changed_when: "'SWITCHED' in ui_rel.stdout"
+  when: ui_dist.stat.exists
+
+- name: Say so when there is no client build
+  ansible.builtin.shell: echo "YAMA-NOTE The web client is missing from this installer copy; the analyst UI was not installed." | tee -a /var/log/yama-install.log
+  when: not ui_dist.stat.exists
+
+- name: Retire the old busy-sandbox timer (replaced by yama-ui-api /busy)
+  ansible.builtin.systemd: { name: yama-ui-active.timer, enabled: false, state: stopped }
+  failed_when: false
+
+- name: Helpers running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    daemon_reload: true
+    state: "{{ 'restarted' if ui_code.changed or ui_units.changed else 'started' }}"
+  loop: [yama-ui-api, yama-ctl]
+
+- name: nginx running
+  ansible.builtin.systemd: { name: nginx, enabled: true, state: started }
+
+- name: CAPE web picks up the new origin
+  ansible.builtin.systemd: { name: cape-web, state: restarted }
+  when: ui_csrf.changed
+
+# ---- LAN access without Tailscale: HTTPS on this host's LAN address, only for the allowed addresses
+# (by default just the PC that ran the Windows app). 8443 = analyst UI, 8444 = CAPE for admins.
+- name: Yama settings folder
+  ansible.builtin.file: { path: /etc/yama, state: directory, mode: "0755" }
+
+- name: TLS folder
+  ansible.builtin.file: { path: /etc/yama/tls, state: directory, mode: "0700" }
+  when: yama_ui_lan | bool
+
+- name: Self-signed certificate for the LAN address (made again if the address changes)
+  ansible.builtin.shell: |
+    set -e
+    d=/etc/yama/tls; h={{ yama_ui_host | quote }}
+    if printf '%s' "$h" | grep -Eq '^[0-9.]+$'; then san="IP:$h"; else san="DNS:$h"; fi
+    if [ -s $d/yama.crt ] && openssl x509 -in $d/yama.crt -noout -ext subjectAltName 2>/dev/null | grep -q "${san#*:}$" \
+       && openssl x509 -in $d/yama.crt -noout -checkend 2592000 >/dev/null; then exit 0; fi
+    umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
+      -subj "/CN=Yama $h" -addext "subjectAltName=$san" -addext "basicConstraints=critical,CA:FALSE" \
+      -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=serverAuth" \
+      -keyout $d/yama.key -out $d/yama.crt 2>/dev/null
+    chmod 644 $d/yama.crt
+    echo MADE
+  register: ui_cert
+  changed_when: "'MADE' in ui_cert.stdout"
+  notify: Reload nginx
+  when: yama_ui_lan | bool
+
+- name: LAN front door (HTTPS, allow-listed addresses only)
+  ansible.builtin.copy:
+    dest: /etc/nginx/sites-available/yama-lan
+    mode: "0644"
+    content: |
+      # Written by the Yama installer: the UI on the LAN without Tailscale. Only these addresses get in.
+      # 8443 -> analyst UI (127.0.0.1:8090), 8444 -> CAPE for admins (127.0.0.1:8092, which checks admin).
+      {% for port, up in [(8443, 8090), (8444, 8092)] %}
+      server {
+          listen {{ port }} ssl;
+          server_name _;
+          ssl_certificate /etc/yama/tls/yama.crt;
+          ssl_certificate_key /etc/yama/tls/yama.key;
+          ssl_protocols TLSv1.2 TLSv1.3;
+          server_tokens off;
+          client_max_body_size 1g;
+      {% for c in lan_ui.allowed_cidrs | default([]) %}
+          allow {{ c }};
+      {% endfor %}
+          deny all;
+          location / {
+              proxy_pass http://127.0.0.1:{{ up }};
+              proxy_http_version 1.1;
+              proxy_set_header Host $http_host;
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection $yama_conn_upgrade;
+              proxy_set_header X-Forwarded-For $remote_addr;
+              proxy_read_timeout 3600s;
+              proxy_request_buffering off;
+          }
+      }
+      {% endfor %}
+  notify: Reload nginx
+  when: yama_ui_lan | bool
+
+- name: LAN front door on or off
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/yama-lan
+    dest: /etc/nginx/sites-enabled/yama-lan
+    state: "{{ 'link' if yama_ui_lan | bool else 'absent' }}"
+  notify: Reload nginx
+
+- name: Firewall lets the allowed addresses reach the UI
+  community.general.ufw:
+    rule: allow
+    src: "{{ item[0] }}"
+    port: "{{ item[1] }}"
+    proto: tcp
+    comment: Yama UI (LAN)
+  loop: "{{ (lan_ui.allowed_cidrs | default([])) | product(['8443', '8444']) | list }}"
+  when: yama_ui_lan | bool
+
+- name: Where the UI is (read by the status probe and the Windows app)
+  ansible.builtin.copy:
+    dest: /etc/yama/ui-url
+    mode: "0644"
+    content: "{{ ('https://' ~ yama_ui_host ~ ':8443/') if (yama_ui_lan | bool or yama_ui_tailnet | bool) else '' }}\n"
+
+- name: Publish on the tailnet only over HTTPS (8443 analyst UI, 443 CAPE for admins)
+  ansible.builtin.shell: |
+    set -e
+    tailscale serve --bg --https=8443 http://127.0.0.1:8090
+    tailscale serve --bg --https=443 http://127.0.0.1:8092
+  register: ui_serve
+  changed_when: false
+  failed_when: ui_serve.rc != 0 and 'not enabled' not in (ui_serve.stderr | lower)
+  when: yama_ui_tailnet | bool
+
+- name: Tell the user if Serve still needs enabling (the Windows app shows these notes)
+  ansible.builtin.shell: >-
+    echo "YAMA-NOTE Turn on HTTPS for your tailnet once (Tailscale admin console, DNS page, Enable HTTPS),
+    then press Install or repair in the Yama app (or run: sudo /opt/yama/install.sh --tags ui)." | tee -a /var/log/yama-install.log
+  when: yama_ui_tailnet | bool and ui_serve.rc | default(0) != 0

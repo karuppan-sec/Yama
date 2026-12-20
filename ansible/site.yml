@@ -23,6 +23,9 @@
     - { role: cape_kvm,      tags: [cape_kvm, cape] }
     - { role: cape,          tags: [cape] }
     - { role: guest_network, tags: [network, cape] }
+    - { role: guest_harden,  tags: [harden, cape] }
     - role: remote_access
-      tags: [remote]
+      tags: [remote, ui]
       when: remote_access is defined and remote_access.tailscale | bool
+    - { role: guacamole,     tags: [guac, ui, cape] }
+    - { role: yama_ui,       tags: [ui] }

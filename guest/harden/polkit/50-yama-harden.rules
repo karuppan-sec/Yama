@@ -1,0 +1,12 @@
+// Yama: let yama-ctl (user cape) start the guest hardening jobs, and nothing else in systemd.
+// The guest name is checked again by yama-ctl (must be a CAPE machine) and by the script itself.
+polkit.addRule(function (action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "cape") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (verb === "start" && unit &&
+            /^yama-harden(-rollback)?@[A-Za-z0-9_-]{1,40}\.service$/.test(unit)) {
+            return polkit.Result.YES;
+        }
+    }
+});

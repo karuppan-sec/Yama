@@ -1,0 +1,36 @@
+[package]
+name = "yama-setup"
+version = "0.2.0"
+edition = "2021"
+description = "Yama installer and tray monitor for Windows"
+license = "GPL-3.0-only"
+
+[lib]
+name = "yama_setup_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+flate2 = "1"
+tar = "0.4"
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "hash-sha1"] }
+rand = "0.10"
+anyhow = "1"
+dirs = "7"
+sha2 = "0.10"
+base64 = "0.22"
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+codegen-units = 1
